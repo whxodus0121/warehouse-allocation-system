@@ -1,0 +1,11 @@
+# 로컬 환경 변수 파일
+.env
+.env.*
+!.env.example
+
+# IDE 및 운영체제 로컬 파일
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
