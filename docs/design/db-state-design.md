@@ -1,0 +1,195 @@
+# 다중 물류센터 주문·재고 할당 시스템 — DB 및 상태 전이 설계
+
+> **후속 결정** · 11개는 최초 논리 모델이다. 멱등 키와 배송 권역을 포함한 핵심 기준은 13개다. 부분 반품은 심화 설계에서 다룬다. 이 문서의 초안과 충돌할 경우 [3-8~3-10 최신 기준](allocation-recovery-test-plan.md)을 적용한다.
+
+> 2026-12-15 | 상세 설계 3-4, 3-5 | 구현 전 설계 기준안
+
+## 1. 범위 및 변경 이력
+
+기존 비즈니스 정책(BD-01~12)과 12월 14일 모듈·클래스 설계(D-01~14)를 이어서 구체화한다. DB의 참조·수량 제약과 상태 전이, 수량 집계 규칙을 정한다. 12월 15일 논의에서 합의한 내용과 남은 상태 설계를 위한 추가 결정(아래 명시)을 포함한다. SQL 마이그레이션 실행, 동시성 테스트, 성능 측정은 아직 수행하지 않았다.
+
+- 신규 상태 결정: 부분 확보/부분 출고는 기존 주문 상태와 수량으로 표현한다. 부족 예약 `SHORTFALL`, 분리 종료 `SUPERSEDED`, 회수 `RECOVERED`를 도입한다.
+- 이전 제안 `inventory_history`는 보류한다. 기존 주문·예약·입고·배송 기록을 재사용한다. 모든 재고 변경을 재현할 수 있다고 가정하지 않는다. 초기 재고·수동 조정·파손 및 회수 검수 기록이 필요해지면 별도 기록을 검토한다.
+- `reserved_capacity`는 이미 출고한 양도 포함하는 의미로 `allocated_capacity`로 정한다. 날짜별 용량 단위는 초기 기준 상품 개수로 선정한다(추가 결정).
+- 기존 `OrderItem`에 `cancelled_quantity`를 추가한다. 최초 주문 수량/가격 및 전체 주문 금액은 유지하고 유효 주문량을 계산한다. 실제 PG 및 정산 원장, 배송비·세금·할인·환불 상세는 범위 밖 또는 후속 설계다.
+
+## 2. 공통 DB 설계 원칙
+
+| 항목 | 결정 및 이유 | 대안/한계 |
+|---|---|---|
+| PK | BIGINT GENERATED ALWAYS AS IDENTITY, 단일 DB가 ID 발급 | UUID는 독립 ID 생성에 유리; IDENTITY는 순번 무결/커밋순 보장 아님 |
+| FK | DB에서 참조 무결성 보장, ON DELETE RESTRICT 기본 | 애플리케이션 검증만으로는 경쟁·직접 SQL 오류에 취약 |
+| UNIQUE | 업무상 자연키 중복 금지 | 독립 PK만으로 업무 중복 방지 불가 |
+| CHECK | 한 행의 수량 범위 및 참조 형태 검증 | 여러 행의 합계, 동시성, 상태 전이 전체는 보장하지 않음 |
+| 시간 | TIMESTAMPTZ / Java Instant, 업무 날짜 DATE / LocalDate | 한국 시간 기준 업무일, DB 타임존 원문 보존 아님 |
+| 금액 | NUMERIC(19,2) / BigDecimal | 부동소수점 오차 회피, 허용 단위·반올림 정책 별도 |
+| 상태 | VARCHAR(30) + CHECK, JPA EnumType.STRING | 문자열 공간 및 이름 변경 마이그레이션 비용 |
+| 인덱스 | 조회 패턴 중심, 중복 인덱스 제거 | 쓰기/공간 비용, 실제 효과는 EXPLAIN ANALYZE로 검증 |
+
+실물 재고 조회와 변경은 JDBC를 기본으로 사용한다. JPA의 관리 엔티티와 JDBC 변경을 같은 데이터에 무분별하게 혼용하지 않는다.
+
+## 3. 논리 ERD (11개 테이블)
+
+```mermaid
+erDiagram
+    CUSTOMERS ||--o{ CUSTOMER_ADDRESSES : registers
+    CUSTOMERS ||--o{ ORDERS : places
+    ORDERS ||--|{ ORDER_ITEMS : contains
+    PRODUCTS ||--o{ ORDER_ITEMS : ordered
+    PRODUCTS ||--o{ INVENTORY : stocked
+    WAREHOUSES ||--o{ INVENTORY : stores
+    PRODUCTS ||--o{ INCOMING_STOCKS : expected
+    WAREHOUSES ||--o{ INCOMING_STOCKS : receives
+    WAREHOUSES ||--o{ WAREHOUSE_CAPACITIES : schedules
+    ORDER_ITEMS ||--o{ RESERVATIONS : holds
+    INVENTORY o|--o{ RESERVATIONS : physical_source
+    INCOMING_STOCKS o|--o{ RESERVATIONS : incoming_source
+    ORDERS ||--o{ SHIPMENTS : ships
+    WAREHOUSES ||--o{ SHIPMENTS : dispatches
+    SHIPMENTS o|--o{ RESERVATIONS : contains
+```
+
+예약은 두 재고 참조 중 정확히 하나를 가진다. `SHORTFALL` 및 종료 예약의 참조는 과거 출처를 나타낼 수 있으며 현재 재고 확보를 뜻하지 않는다. Shipment는 Order와 Warehouse를 직접 참조한다. 출고일의 용량 행과의 논리적 연결은 `(warehouse_id, scheduled_shipping_date)`이며, 일치 검증은 서비스 및 트랜잭션에서 수행한다. Allocation, ShipmentItem, inventory_history 테이블은 만들지 않는다.
+
+## 4. 컬럼과 제약조건 기준안
+
+모든 테이블은 `id BIGINT ... IDENTITY PRIMARY KEY`를 기본으로 한다. 아래 `*_id` 참조는 BIGINT, 수량은 INTEGER, 시각은 TIMESTAMPTZ, 금액은 NUMERIC(19,2), 상태는 VARCHAR(30)이다. `?`는 nullable, 나머지는 NOT NULL을 기본으로 한다. 문자열 길이와 공통 생성/수정 시각의 세부 DDL은 구현 시 결정한다.
+
+| 테이블 | 핵심 컬럼 | 주요 제약 |
+|---|---|---|
+| customers | name, phone_number | PK |
+| customer_addresses | customer_id, recipient_name, phone_number, address, detail_address?, postal_code | FK customer |
+| products | name, unit_price, status | 가격 >= 0, ACTIVE/INACTIVE |
+| warehouses | name, region, daily_capacity | daily_capacity >= 0; 날짜별 행 생성 시 기본값 |
+| warehouse_capacities | warehouse_id, capacity_date (DATE), capacity, allocated_capacity | UNIQUE(warehouse_id, capacity_date), 0 <= allocated_capacity <= capacity |
+| inventory | warehouse_id, product_id, physical_quantity, reserved_quantity | UNIQUE(product_id, warehouse_id), 0 <= reserved_quantity <= physical_quantity |
+| incoming_stocks | warehouse_id, product_id, expected_quantity, reserved_quantity, received_quantity?, expected_arrival_at, received_at?, status | expected_quantity > 0, 0 <= reserved_quantity <= expected_quantity, received_quantity >= 0; 종료 시 reserved_quantity=0 |
+| orders | customer_id, status, created_at, expires_at, delivery_deadline, total_amount, recipient_name, phone_number, address, detail_address?, postal_code | 금액 >= 0, expires_at > created_at; 배송지 스냅샷 |
+| order_items | order_id, product_id, product_name, unit_price, quantity, cancelled_quantity | UNIQUE(order_id, product_id), quantity > 0, 0 <= cancelled_quantity <= quantity, unit_price >= 0 |
+| reservations | order_item_id, inventory_id?, incoming_stock_id?, shipment_id?, quantity, status, created_at, priority_at | quantity > 0, 정확히 하나의 재고 FK, 상태별 참조 검증 |
+| shipments | order_id, warehouse_id, scheduled_shipping_date (DATE), shipped_at?, delivered_at?, recovered_at?, status | 상태별 시각 조건, 주문/센터 일치 검증 |
+
+배송지 스냅샷은 orders에만 보관한다. 고객의 등록 주소 수정은 기존 주문에 영향을 주지 않는다. 상품 판매 중단은 INACTIVE로 처리한다. 기존 주문의 배송·취소는 계속 가능하다. 실제 금액 정산은 모의 결제 범위에서 후속 설계한다.
+
+### 4.1 핵심 SQL 제약 예시 (전체 마이그레이션 아님)
+
+```sql
+-- inventory
+UNIQUE (product_id, warehouse_id),
+CHECK (physical_quantity >= 0),
+CHECK (reserved_quantity >= 0 AND reserved_quantity <= physical_quantity)
+-- reservations: 정확히 하나의 출처
+CHECK ((inventory_id IS NOT NULL) <> (incoming_stock_id IS NOT NULL))
+-- order_items
+CHECK (quantity > 0 AND cancelled_quantity BETWEEN 0 AND quantity)
+-- warehouse_capacities
+CHECK (allocated_capacity BETWEEN 0 AND capacity)
+```
+
+상품 ID 일치, Shipment의 주문/센터 일치, 여러 예약 합계와 주문량 일치는 Service에서 검증한다. 복합 FK용 중복 product_id 및 추가 UNIQUE를 피한다. 이 선택은 직접 SQL로 업무 규칙을 위반할 수 있다는 한계가 있다. 예약/주문 상품의 상품 ID, 센터 및 출처 식별 정보는 허용된 전이 외에 임의 변경하지 않는다.
+
+### 4.2 초기 인덱스 후보
+
+```sql
+-- inventory UNIQUE(product_id, warehouse_id)가 상품 역탐색 및 두 ID 조회 지원
+CREATE INDEX idx_orders_expiry ON orders (expires_at) WHERE status = 'PENDING';
+CREATE INDEX idx_reservations_item ON reservations (order_item_id);
+CREATE INDEX idx_reservations_incoming_priority ON reservations (incoming_stock_id, priority_at, id);
+CREATE INDEX idx_reservations_shipment ON reservations (shipment_id);
+CREATE INDEX idx_shipments_order ON shipments (order_id);
+CREATE INDEX idx_incoming_product_arrival ON incoming_stocks (product_id, expected_arrival_at);
+```
+
+`priority_at, id`는 동점 시 결정적인 탐색 순서를 제공한다. 전역 FIFO/커밋 순서는 보장하지 않는다. 실제 쿼리는 `ORDER BY priority_at, id`로 명시한다. 부분 인덱스 사용을 위해 쿼리의 상태 조건이 인덱스 조건을 함의해야 한다(파라미터화 실행 계획 포함). FK 참조 컬럼에 인덱스가 자동 생성되지는 않는다. 부모 삭제/변경 검사 비용도 고려한다. 나머지 인덱스는 측정 후 추가한다.
+
+## 5. 상태 전이
+
+### 5.1 Order
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING
+    PENDING --> CONFIRMED : 유효시간 내 전체 유효 수량 확보 및 용량 확보
+    PENDING --> EXPIRED : 마감 도달
+    PENDING --> CANCELLED : 전체 취소
+    CONFIRMED --> SHIPPING : 첫 출고
+    CONFIRMED --> CANCELLED : 전체 취소
+    SHIPPING --> DELIVERED : 유효 주문량 전부 배송 완료
+    SHIPPING --> CANCELLED : 전량 취소 및 회수 완료
+```
+
+- PENDING: 부분 확보와 전체 확보를 같은 상태로 관리한다. 유효 주문량 전부가 확보되고 만료되지 않았을 때만 결제 확정이 가능하다. 부족량이 남으면 결제 차단 또는 고객이 부족분 부분 취소 후 명시적으로 확정한다. 동의 없이 수량·기한 변경 금지.
+- CONFIRMED: 모의 결제 및 출고 용량 확보 완료, 아직 미출고. 입고 부족이 발생해도 결제 상태는 유지하고 부족량을 노출한다. SHIPPING: 일부라도 반출된 주문. 부족량이 남아도 상태를 되돌리지 않는다.
+- DELIVERED: 모든 비취소 주문 수량이 실제 배송 완료(해당 예약의 Shipment=DELIVERED)이고 유효 수량 > 0. 단순히 생성된 Shipment가 전부 완료되었다는 조건만 사용하지 않는다. 동일 주문의 동시 배송 완료와 취소는 주문 잠금 규칙으로 직렬화한다.
+- CANCELLED: 전량 취소가 실제 확정되었고 진행 중 회수가 없다. 일부 취소는 상태를 추가하지 않고 수량으로 표현한다. EXPIRED: 미결제 임시 주문에만 적용한다. 결제된 주문은 만료되지 않는다.
+- 종료 주문을 재개하지 않는다. 결제/만료/취소 경쟁에서는 주문 행 잠금 또는 조건부 전이로 단일 승자를 보장한다. 스케줄러가 늦어도 `now >= expires_at`이면 결제 거절한다.
+
+### 5.2 Reservation
+
+| 상태 | 의미 / 재고 반영 |
+|---|---|
+| HELD | 임시 확보, 실물 또는 예정 재고 reserved_quantity 포함 |
+| CONFIRMED | 결제 확정 확보, HELD에서 전환 시 예약량 중복 증가 금지 |
+| SHORTFALL | 기존 확보가 무효화된 미충족 권한, 과거 출처와 priority_at 보존; 현재 재고·출고 확보량에는 포함하지 않음 |
+| SHIPPED | 실물 재고에서 반출 완료, 활성 예약량 제외 |
+| CANCELLED / EXPIRED | 고객 취소 / 임시 만료에 따른 종료 |
+| REALLOCATED | 대체 출처 확보로 기존 예약 종료 |
+| SUPERSEDED | 일부 수량을 분리할 때 원래 행 종료, 자식 수량과 원래 양 일치 |
+| RECOVERED | 반출된 상품의 취소 회수 완료(검수 후), 기존 반출 기록 보존 |
+
+허용 전이: HELD→CONFIRMED/EXPIRED/CANCELLED/REALLOCATED/SUPERSEDED/SHORTFALL, CONFIRMED→SHIPPED/CANCELLED/REALLOCATED/SUPERSEDED/SHORTFALL, SHORTFALL→REALLOCATED/SUPERSEDED/CANCELLED(미결제 주문 만료 시 EXPIRED), SHIPPED→RECOVERED(운송 중단 및 검수 완료 조건). 그 외 종료 상태는 재활성화하지 않는다. SHORTFALL은 결제 시 활성 확보로 집계하지 않는다. 결제 전/후 구분은 Order로 판단한다. 재할당은 원래 priority_at 유지, 최초 확보되지 않은 부족량은 별도 권한이 없어 새 확보 시각을 사용한다.
+
+부분 수량 예: 기존 5개 예약 중 3개 확보 가능, 2개 부족이면 기존 5개를 SUPERSEDED로 종료하고 3개 HELD/CONFIRMED 및 2개 SHORTFALL 생성. 확보량과 우선순위는 보존하고 원래 행과 새 행을 동시에 집계하지 않는다. 한 예약의 부분 취소도 같은 방식(잔여 활성 + 취소 수량 행)으로 처리한다. 취소량 증가는 OrderItem과 함께 원자적으로 처리한다. 실제 출고된 예약은 분리하지 않는다. 별도 계보 FK는 추가하지 않으므로 정확한 재할당 그래프는 복원되지 않는다.
+
+### 5.3 IncomingStock
+
+| 전이 | 조건 및 처리 |
+|---|---|
+| SCHEDULED → DELAYED | 도착 예정 변경, 납기 재평가 및 대체 탐색; 유효한 기존 권한은 대체 확보 전 해제하지 않음 |
+| DELAYED → DELAYED | 추가 일정 변경, 같은 입고 건 유지 |
+| SCHEDULED/DELAYED → RECEIVED | 실제 입고 처리(예정과 실제 수량 별도 보존), 한 번만 실행 |
+| SCHEDULED/DELAYED → CANCELLED | 입고 불가, 해당 예약의 대체 탐색/부족 권한 처리 |
+
+RECEIVED/CANCELLED는 종료 상태. 정상 입고 시 기존 활성 예약 ID를 유지하며 출처를 실물로 전환한다. 실제 입고량이 예약량보다 부족하면 priority_at, id 순서로 가능한 수량만 이전하고 부족은 SHORTFALL로 남긴다. 남은 예정 물량은 별도 신규 입고 건으로 관리한다. 실제 입고량이 더 많다면 검수된 초과분을 가용 재고로 반영한다. 종료 시 예정 예약량은 0. 입고량 반영, 예약 이전/분리, 입고 상태 변경은 같은 트랜잭션으로 처리한다. 이후 대체 탐색·고객 선택은 재시도 가능한 후속 흐름으로 다룬다. 고객 간 교환은 BD-07의 교차 거리/운영 조건 및 양쪽 납기를 만족할 때만 원자적으로 실행한다.
+
+### 5.4 Shipment
+
+| 전이 | 조건 및 처리 |
+|---|---|
+| READY → SHIPPED | 연결된 유효 확정 예약 전체가 실물 재고, 출고일 용량 확보, 원자적 차감 |
+| READY → CANCELLED | 출고 전 취소 또는 대체, 미사용 용량 반환 |
+| SHIPPED → DELIVERED | 배송 완료 확인 |
+| SHIPPED → INTERCEPT_REQUESTED | 운송 중단 요청(재고 증가 금지) |
+| INTERCEPT_REQUESTED → SHIPPED | 중단 실패, 배송 계속 |
+| INTERCEPT_REQUESTED → DELIVERED | 중단 중 배송 완료가 확인됨 |
+| INTERCEPT_REQUESTED → RECOVERED | 실제 회수·검수 완료, 판매 가능 수량만 실물 증가, 취소량 확정 |
+
+Shipment는 결제 확정 후 생성하고 센터별/출고일별 묶음 단위를 표현한다. 미출고 예약에만 재할당 및 배송 연결 변경을 허용한다. 기존 Shipment의 예약이 모두 제거되면 CANCELLED, 일부만 제거되면 READY 유지 및 해당 수량만 용량 반환. 부족 예약은 READY에 그대로 연결하지 않고 계획을 재조정한다. 출고 이후 용량은 회수 여부와 무관하게 소비된 것으로 유지한다. 동일 예약은 한 Shipment에서만 전량 출고한다. 초기 회수는 Shipment 단위 전량 회수를 기준으로 한다(추가 범위 결정). 회수 실패 이후 반품·부분 회수·검수 불합격의 상세 기록 및 실제 환불은 3-9 후속 설계이며 기존 회수 가능 시 취소 정책을 제거하는 결정은 아니다.
+
+## 6. 수량 및 용량 불변식
+
+- 실물 재고: `available = physical_quantity - reserved_quantity`. reserved_quantity는 해당 출처 HELD/CONFIRMED 합계와 일치한다. 예정 재고도 종료 전 같은 원칙 적용. 출고 시 physical/reserved 동시 차감. 실제 회수 검수 전 재고 증가 없음.
+- 주문 상품: `effective = quantity - cancelled_quantity`. 활성 확보 + SHIPPED 수량 <= effective. SHIPPED는 배송 완료된 수량도 포함하며 회수 확정된 RECOVERED는 제외한다. 미충족량 = effective - 활성 확보 - SHIPPED. SHORTFALL은 미충족량 중 기존 우선권 보존분이며 중복 집계하지 않는다. 취소량과 RECOVERED/취소 이력은 같은 트랜잭션에서 일치시킨다.
+- 용량: `allocated_capacity`는 해당 센터·일자의 미출고 확보량 + 이미 출고하여 소비한 양. 임시 단계는 조회만, 결제에서 조건부 UPDATE로 확보. 출고 시 감소시키지 않는다. 출고 전 취소/부족/이전 시 미사용 양만 반환. 출고일 변경은 기존 날짜 용량 반환 및 새 날짜 확보를 원자적으로 처리하며 실제 출고 날짜와 확보 날짜가 맞아야 한다. 과거 용량으로 다른 날짜 출고 금지.
+- 결제 단계의 상위 2순위 재탐색 및 기존 권한 유지 정책은 이전 D-12 유지. 후보 우선순위 최신성·다중 센터 단위는 3-8에서 정한다.
+- 주문 관련 동시 전이는 동일 주문 행을 먼저 잠그는 방향으로 통일하고 필요 시 order_items 행을 잠근다. 주문 상품만 변경하는 경로도 공통 잠금 규칙을 우회하지 않는다. 여러 주문/재고/용량 행을 다루는 전체 잠금 순서와 교착 재시도는 3-7에서 결정한다. CHECK는 갱신 손실과 여러 행 합계를 방지하지 못한다.
+
+## 7. 검증 계획 (미실행)
+
+| 시나리오 | 기대 결과 |
+|---|---|
+| 동일 센터·상품 중복 INSERT | UNIQUE 위반 |
+| 예약 출처 둘 다 NULL / 둘 다 존재 | CHECK 위반 |
+| 잘못된 상품/배송 주문 연결 | Service에서 거절 |
+| 서로 다른 센터에서 같은 주문 상품 6+5 예약 경쟁 (요구 10) | 10 초과 확보 없음 |
+| 결제와 만료 동시 요청 | 하나의 상태 전이 승리, 중복 해제 없음 |
+| 예정 50/예약 20, 실제 17 | 확보 17, 부족 권한 3, 재고 음수 없음 |
+| 부분 취소/분리/재할당 실패 | 원래 권한과 수량 일치, 종료 기록 중복 집계 없음 |
+| 출고량 300/확보 800/한도 1000 | 출고 후 allocated=800, 신규 최대 200 |
+| 부족 예약이 남은 채 생성 배송 전부 완료 | 주문 DELIVERED 금지 |
+| 운송 중단 요청/실패/회수 재전송 | 검수 완료 전 복구 없음, 중복 회수 없음 |
+| 상품 역탐색/만료/입고 우선순위 조회 | EXPLAIN ANALYZE로 인덱스 사용·정렬·비용 확인 |
+
+## 8. 후속 단계 및 한계
+
+3-4/3-5의 논리 설계 기준안을 완료한다. 신규 상태 및 부분 수량 처리 등 추가 결정은 검토 가능한 설계 기준이지 구현 결과가 아니다. 3-6 API에서 고객의 부족분 선택·배송 기한 동의·멱등 요청을 정의한다. 3-7에서 상태 전이 SQL, 잠금 순서, 부분 성공 커밋 경계, JPA/JDBC 혼용과 원자적 용량 확보를 확정한다. 3-8에서 할당 가중치·상위 후보·배송일 계산을 구체화한다. 3-9에서 중단/반품/회수 불합격, 고객 미응답, 재시작 복구 및 실제 정산 범위를 정한다. 실제 DDL 및 테스트는 아직 실행하지 않았다.
