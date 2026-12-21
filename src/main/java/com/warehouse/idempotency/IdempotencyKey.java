@@ -60,6 +60,12 @@ public class IdempotencyKey {
         this.expiresAt = expiresAt;
     }
 
+    void complete(int status, String body, String location) {
+        this.responseStatus = status;
+        this.responseBody = body;
+        this.responseLocation = location;
+    }
+
     public Long getId() {
         return id;
     }

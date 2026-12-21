@@ -1,5 +1,6 @@
 package com.warehouse.inventory;
 
+import java.util.List;
 import java.util.Optional;
 
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -24,6 +25,11 @@ public class InventoryRepository {
                 .param("warehouseId", warehouseId)
                 .query(Inventory.class)
                 .optional();
+    }
+
+    public void lockByIds(List<Long> ids) {
+        jdbc.sql("SELECT id FROM inventory WHERE id IN (:ids) ORDER BY id FOR UPDATE")
+                .param("ids", ids).query(Long.class).list();
     }
 
     public int increaseReservedQuantity(long id, int quantity) {
