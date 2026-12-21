@@ -1,0 +1,19 @@
+services:
+  db:
+    image: postgres:18.7
+    environment:
+      POSTGRES_DB: warehouse_dev
+      POSTGRES_USER: warehouse_dev
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD for the development database}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "warehouse_dev", "-d", "warehouse_dev"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  postgres_data:
