@@ -35,4 +35,16 @@ class WarehouseApplicationTests {
             assertEquals("UP", JsonMapper.builder().build().readTree(response.body()).path("status").stringValue());
         }
     }
+
+    @Test
+    void localAuthenticationIsUnavailableWithoutLocalProfile() throws Exception {
+        HttpRequest request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + "/api/v1/auth/me"))
+                .timeout(Duration.ofSeconds(5))
+                .GET()
+                .build();
+
+        try (HttpClient client = HttpClient.newHttpClient()) {
+            assertEquals(401, client.send(request, HttpResponse.BodyHandlers.ofString()).statusCode());
+        }
+    }
 }

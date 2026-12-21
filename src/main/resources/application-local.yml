@@ -1,0 +1,11 @@
+server:
+  address: 127.0.0.1
+
+spring:
+  flyway:
+    locations: classpath:db/migration,classpath:db/local
+
+warehouse:
+  local:
+    customer-password: ${DEV_CUSTOMER_PASSWORD}
+    operator-password: ${DEV_OPERATOR_PASSWORD}
