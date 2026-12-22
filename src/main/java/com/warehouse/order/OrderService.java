@@ -4,8 +4,6 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.SQLException;
-import java.time.Clock;
-import java.time.Instant;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -22,18 +20,14 @@ import org.springframework.stereotype.Service;
 @Service
 public class OrderService {
 
-    private final Clock clock;
     private final CustomerService customers;
     private final AllocationCandidateRepository candidates;
-    private final AllocationService allocation;
     private final OrderCreationTransaction transaction;
 
-    public OrderService(Clock clock, CustomerService customers, AllocationCandidateRepository candidates,
-            AllocationService allocation, OrderCreationTransaction transaction) {
-        this.clock = clock;
+    public OrderService(CustomerService customers, AllocationCandidateRepository candidates,
+            OrderCreationTransaction transaction) {
         this.customers = customers;
         this.candidates = candidates;
-        this.allocation = allocation;
         this.transaction = transaction;
     }
 
@@ -46,13 +40,10 @@ public class OrderService {
         var demands = items.stream().map(item -> new AllocationService.Demand(item.productId(), item.quantity())).toList();
         String hash = hash(request, items);
 
-        Instant selectedDeadline = request.deliveryDeadline();
         for (int attempt = 0; ; attempt++) {
             try {
-                Preview preview = preview(customerId, request, demands, selectedDeadline);
-                // Keep the first selected deadline even if a new attempt observes different inventory.
-                selectedDeadline = preview.deadline();
-                return transaction.create(customerId, key, hash, request, demands, preview);
+                CandidateSelection selection = collectCandidates(customerId, request, demands);
+                return transaction.create(customerId, key, hash, request, demands, selection);
             } catch (RuntimeException failure) {
                 if (!retryable(failure)) throw failure;
                 if (attempt == 2) throw ApiException.temporary();
@@ -67,17 +58,13 @@ public class OrderService {
         }
     }
 
-    private Preview preview(long customerId, CreateOrderRequest request, List<AllocationService.Demand> demands,
-            Instant selectedDeadline) {
-        Instant now = clock.instant();
-        var day = now.atZone(AllocationService.BUSINESS_ZONE).toLocalDate();
+    private CandidateSelection collectCandidates(long customerId, CreateOrderRequest request,
+            List<AllocationService.Demand> demands) {
         String region = customers.findOwnedAddress(customerId, request.addressId())
                 .map(CustomerService.AddressSnapshot::regionCode).orElse(null);
-        var rows = region == null ? List.<AllocationService.Candidate>of() : candidates.find(region,
-                demands.stream().map(AllocationService.Demand::productId).toList(), day, day.plusDays(1));
-        var plan = allocation.choose(demands, rows, now, selectedDeadline);
-        return new Preview(region, plan.deadline(), rows.stream().map(AllocationService.Candidate::inventoryId)
-                .distinct().sorted().toList());
+        var ids = region == null ? List.<Long>of() : candidates.findInventoryIds(region,
+                demands.stream().map(AllocationService.Demand::productId).toList());
+        return new CandidateSelection(region, ids.stream().distinct().sorted().toList());
     }
 
     private static String hash(CreateOrderRequest request, List<CreateOrderRequest.Item> items) {
@@ -100,5 +87,5 @@ public class OrderService {
         return false;
     }
 
-    record Preview(String region, Instant deadline, List<Long> inventoryIds) {}
+    record CandidateSelection(String region, List<Long> inventoryIds) {}
 }

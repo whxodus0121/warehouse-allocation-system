@@ -58,23 +58,20 @@ public class OrderCreationTransaction {
 
     @Transactional(isolation = Isolation.READ_COMMITTED, rollbackFor = Exception.class)
     public StoredResponse create(long customerId, String key, String hash, CreateOrderRequest request,
-            List<AllocationService.Demand> demands, OrderService.Preview preview) {
+            List<AllocationService.Demand> demands, OrderService.CandidateSelection selection) {
         String actor = "CUSTOMER:" + customerId;
         var replay = idempotency.claim(actor, OPERATION, key, hash, clock.instant().truncatedTo(ChronoUnit.MICROS));
         if (replay.isPresent()) return replay.get();
 
         var address = customers.findOwnedAddress(customerId, request.addressId()).orElseThrow(ApiException::notFound);
-        if (!Objects.equals(address.regionCode(), preview.region())) throw ApiException.temporary();
+        if (!Objects.equals(address.regionCode(), selection.region())) throw ApiException.temporary();
         var productIds = demands.stream().map(AllocationService.Demand::productId).toList();
         var snapshots = products.findActiveProducts(productIds);
         if (snapshots.size() != demands.size()) throw ApiException.invalid("판매 가능한 상품만 주문할 수 있습니다.");
 
+        // Preserve the creation-time anchor before any inventory lock wait.
         Instant created = clock.instant().truncatedTo(ChronoUnit.MICROS);
-        Instant deadline = preview.deadline();
-        if (!allocation.defaultDeadlines(created).contains(deadline)) {
-            if (request.deliveryDeadline() != null) throw ApiException.invalid("배송 기한은 미래의 당일 또는 익일 20시여야 합니다.");
-            throw ApiException.temporary();
-        }
+        Instant expiresAt = created.plus(10, ChronoUnit.MINUTES);
 
         var items = demands.stream().map(demand -> {
             var snapshot = snapshots.get(demand.productId());
@@ -86,18 +83,24 @@ public class OrderCreationTransaction {
 
         var shipping = new ShippingAddress(address.recipientName(), address.phoneNumber(), address.address(),
                 address.detailAddress(), address.postalCode(), address.regionCode());
-        Order order = orders.saveAndFlush(new Order(customerId, Order.Status.PENDING, created,
-                created.plus(10, ChronoUnit.MINUTES), deadline, total, shipping, items));
-
-        // Lock the complete bounded candidate set in inventory ID order before rebuilding the plan.
-        inventory.lockCandidates(preview.inventoryIds());
+        // Only existing inventory rows are locked; the order and items are new rows in this transaction.
+        var locked = new HashSet<>(inventory.lockCandidates(selection.inventoryIds()));
         Instant currentTime = clock.instant();
-        if (!currentTime.isBefore(order.getExpiresAt())) throw ApiException.temporary();
+        if (!currentTime.isBefore(expiresAt)) throw ApiException.temporary();
+        if (request.deliveryDeadline() != null
+                && !allocation.defaultDeadlines(currentTime).contains(request.deliveryDeadline())) {
+            throw ApiException.invalid("배송 기한은 미래의 당일 또는 익일 20시여야 합니다.");
+        }
         var day = currentTime.atZone(AllocationService.BUSINESS_ZONE).toLocalDate();
-        var locked = new HashSet<>(preview.inventoryIds());
-        var fresh = candidates.find(address.regionCode(), productIds, day, deadline.atZone(AllocationService.BUSINESS_ZONE).toLocalDate())
-                .stream().filter(candidate -> locked.contains(candidate.inventoryId())).toList();
-        var plan = allocation.plan(demands, fresh, currentTime, deadline);
+        var fresh = candidates.find(address.regionCode(), productIds, day, day.plusDays(1));
+        if (fresh.stream().anyMatch(candidate -> !locked.contains(candidate.inventoryId()))) {
+            throw ApiException.temporary();
+        }
+        var plan = allocation.choose(demands, fresh, currentTime, request.deliveryDeadline());
+        if (!clock.instant().isBefore(expiresAt)) throw ApiException.temporary();
+
+        Order order = orders.saveAndFlush(new Order(customerId, Order.Status.PENDING, created,
+                expiresAt, plan.deadline(), total, shipping, items));
         Map<Long, OrderItem> byProduct = order.getItems().stream().collect(Collectors.toMap(OrderItem::getProductId, item -> item));
         Map<Long, Integer> reserved = new HashMap<>();
         for (var entry : plan.allocations()) {
@@ -106,6 +109,7 @@ public class OrderCreationTransaction {
             }
         }
 
+        if (!clock.instant().isBefore(expiresAt)) throw ApiException.temporary();
         var responseItems = order.getItems().stream().map(item -> {
             int quantity = reserved.getOrDefault(item.getProductId(), 0);
             return new CreateOrderResponse.Item(item.getId(), item.getProductId(), item.getQuantity(), 0,

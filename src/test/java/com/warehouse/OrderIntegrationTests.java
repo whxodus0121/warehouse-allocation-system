@@ -11,6 +11,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
@@ -18,13 +19,17 @@ import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import javax.sql.DataSource;
 
 import com.warehouse.order.CreateOrderRequest;
 import com.warehouse.order.OrderService;
+import com.warehouse.order.OrderExpirationTransaction;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -58,6 +63,8 @@ class OrderIntegrationTests {
     @Autowired JdbcClient jdbc;
     @Autowired DataSource dataSource;
     @Autowired OrderService orders;
+    @Autowired OrderExpirationTransaction expiration;
+    @Autowired TestClock clock;
     @LocalServerPort int port;
 
     private final JsonMapper json = JsonMapper.builder().build();
@@ -78,6 +85,7 @@ class OrderIntegrationTests {
 
     @BeforeEach
     void fixture() throws Exception {
+        clock.set(NOW);
         region = "T-" + UUID.randomUUID().toString().substring(0, 16);
         addressId = address(1);
         product = product("ACTIVE");
@@ -215,8 +223,9 @@ class OrderIntegrationTests {
         assertThat(reserved(tomorrowStock)).isZero();
     }
 
-    @Test
-    void lockWaitReplansWithoutExtendingInitiallySelectedDeadline() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void lockWaitReplansLatestStockAndRespectsExplicitDeadline(boolean explicit) throws Exception {
         long tomorrowCenter = warehouse(region, "PRIMARY", 10, 100, DAY.plusDays(1));
         long tomorrowStock = stock(tomorrowCenter, product, 30);
         try (var connection = dataSource.getConnection();
@@ -232,7 +241,9 @@ class OrderIntegrationTests {
                 lock.setLong(1, inventory);
                 lock.executeQuery().close();
             }
-            var future = executor.submit(() -> post(key(), request(product, 2), customer(), true));
+            var request = new CreateOrderRequest(addressId, List.of(new CreateOrderRequest.Item(product, 2)), explicit ? TODAY : null);
+            String requestKey = key();
+            var future = executor.submit(() -> post(requestKey, request, customer(), true));
             try {
                 long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
                 boolean waiting = false;
@@ -242,7 +253,8 @@ class OrderIntegrationTests {
                     if (waiting) break;
                     Thread.sleep(50);
                 }
-                assertThat(waiting).as("order is waiting for the inventory lock after preview").isTrue();
+                assertThat(waiting).as("order is waiting for the inventory lock after candidate collection").isTrue();
+                clock.set(NOW.plusSeconds(90));
                 try (var update = connection.prepareStatement("UPDATE inventory SET physical_quantity=0 WHERE id=?")) {
                     update.setLong(1, inventory);
                     assertThat(update.executeUpdate()).isOne();
@@ -252,14 +264,53 @@ class OrderIntegrationTests {
                 // Release the lock before closing the executor even if the assertion fails.
                 connection.rollback();
             }
-            var body = created(future.get(30, TimeUnit.SECONDS));
-            assertThat(Instant.parse(body.path("deliveryDeadline").asString())).isEqualTo(TODAY);
-            assertItem(body, 2, 0, 2);
-            assertThat(body.path("paymentAvailable").asBoolean()).isFalse();
+            var response = future.get(30, TimeUnit.SECONDS);
+            var body = created(response);
+            assertThat(Instant.parse(body.path("deliveryDeadline").asString())).isEqualTo(explicit ? TODAY : TOMORROW);
+            assertThat(Instant.parse(body.path("expiresAt").asString())).isEqualTo(NOW.plusSeconds(600));
+            assertItem(body, 2, explicit ? 0 : 2, explicit ? 2 : 0);
+            assertThat(body.path("paymentAvailable").asBoolean()).isEqualTo(!explicit);
             assertThat(reserved(inventory)).isZero();
-            assertThat(reserved(tomorrowStock)).isZero();
+            assertThat(reserved(tomorrowStock)).isEqualTo(explicit ? 0 : 2);
+            assertThat(held(tomorrowStock)).isEqualTo(explicit ? 0 : 2);
             assertThat(orderCount()).isOne();
+            assertThat(keyCount(requestKey)).isOne();
+            var replay = post(requestKey, request, customer(), true);
+            assertThat(replay.statusCode()).isEqualTo(201);
+            assertThat(replay.body()).isEqualTo(response.body());
+            assertThat(replay.headers().firstValue("Location")).isEqualTo(response.headers().firstValue("Location"));
+            assertThat(orderCount()).isOne();
+            assertThat(held(tomorrowStock)).isEqualTo(explicit ? 0 : 2);
         }
+    }
+
+    @Test
+    void automaticDeadlineAndOriginalResponseReplayEvenAfterActualExpiration() throws Exception {
+        String requestKey = key();
+        var request = request(product, 2);
+        var first = post(requestKey, request, customer(), true);
+        var body = created(first);
+        long orderId = body.path("orderId").asLong();
+        assertThat(reserved(inventory)).isEqualTo(2);
+        // Expiration uses database time, not the fixed future Clock used by order creation.
+        jdbc.sql("""
+                UPDATE orders SET created_at=statement_timestamp()-interval '11 minutes',
+                    expires_at=statement_timestamp()-interval '1 minute' WHERE id=?
+                """).param(orderId).update();
+        assertThat(expiration.expire(orderId)).isTrue();
+        assertThat(reserved(inventory)).isZero();
+        assertThat(held(inventory)).isZero();
+        var replay = post(requestKey, request, customer(), true);
+        assertThat(replay.statusCode()).isEqualTo(201);
+        assertThat(replay.body()).isEqualTo(first.body());
+        assertThat(replay.headers().firstValue("Location")).isEqualTo(first.headers().firstValue("Location"));
+        assertThat(orderCount()).isOne();
+        assertThat(keyCount(requestKey)).isOne();
+        assertThat(reserved(inventory)).isZero();
+        assertThat(jdbc.sql("SELECT status FROM orders WHERE id=?").param(orderId).query(String.class).single())
+                .isEqualTo("EXPIRED");
+        assertThat(jdbc.sql("SELECT count(*) FROM reservations WHERE inventory_id=? AND status='EXPIRED'")
+                .param(inventory).query(Long.class).single()).isOne();
     }
 
     @Test
@@ -632,6 +683,21 @@ class OrderIntegrationTests {
         }
 
         @Bean @Primary
-        Clock fixedClock() { return Clock.fixed(NOW, ZoneOffset.UTC); }
+        TestClock fixedClock() { return new TestClock(new AtomicReference<>(NOW), ZoneOffset.UTC); }
+    }
+
+    static final class TestClock extends Clock {
+        private final AtomicReference<Instant> time;
+        private final ZoneId zone;
+
+        TestClock(AtomicReference<Instant> time, ZoneId zone) {
+            this.time = time;
+            this.zone = zone;
+        }
+
+        void set(Instant instant) { time.set(instant); }
+        @Override public Instant instant() { return time.get(); }
+        @Override public ZoneId getZone() { return zone; }
+        @Override public Clock withZone(ZoneId newZone) { return new TestClock(time, newZone); }
     }
 }

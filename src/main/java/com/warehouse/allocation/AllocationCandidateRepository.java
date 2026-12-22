@@ -15,6 +15,15 @@ public class AllocationCandidateRepository {
         this.jdbc = jdbc;
     }
 
+    public List<Long> findInventoryIds(String region, List<Long> productIds) {
+        return jdbc.sql("""
+                SELECT i.id FROM inventory i
+                JOIN warehouse_delivery_regions r ON r.warehouse_id = i.warehouse_id
+                WHERE r.region_code = :region AND i.product_id IN (:products)
+                ORDER BY i.id
+                """).param("region", region).param("products", productIds).query(Long.class).list();
+    }
+
     public List<AllocationService.Candidate> find(String region, List<Long> productIds, LocalDate start, LocalDate end) {
         return jdbc.sql("""
                 SELECT i.id AS inventory_id, i.product_id, i.warehouse_id,

@@ -27,8 +27,8 @@ public class InventoryRepository {
                 .optional();
     }
 
-    public void lockByIds(List<Long> ids) {
-        jdbc.sql("SELECT id FROM inventory WHERE id IN (:ids) ORDER BY id FOR UPDATE")
+    public List<Long> lockByIds(List<Long> ids) {
+        return jdbc.sql("SELECT id FROM inventory WHERE id IN (:ids) ORDER BY id FOR UPDATE")
                 .param("ids", ids).query(Long.class).list();
     }
 
@@ -42,5 +42,13 @@ public class InventoryRepository {
                 .param("id", id)
                 .param("quantity", quantity)
                 .update();
+    }
+
+    public int decreaseReservedQuantity(long id, int quantity) {
+        return jdbc.sql("""
+                UPDATE inventory
+                SET reserved_quantity = reserved_quantity - :quantity
+                WHERE id = :id AND :quantity > 0 AND reserved_quantity >= :quantity
+                """).param("id", id).param("quantity", quantity).update();
     }
 }
