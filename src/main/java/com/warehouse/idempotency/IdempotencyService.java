@@ -25,7 +25,7 @@ public class IdempotencyService {
         IdempotencyKey existing = find(actor, operation, key);
         if (!existing.getRequestHash().equals(hash)) throw ApiException.conflict();
         if (existing.getResponseStatus() == null || existing.getResponseBody() == null
-                || existing.getResponseLocation() == null) throw ApiException.temporary();
+                || (existing.getResponseStatus() == 201 && existing.getResponseLocation() == null)) throw ApiException.temporary();
         return Optional.of(new StoredResponse(existing.getResponseStatus(), existing.getResponseBody(),
                 existing.getResponseLocation()));
     }

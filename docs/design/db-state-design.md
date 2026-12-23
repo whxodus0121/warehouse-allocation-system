@@ -69,7 +69,7 @@ erDiagram
 | reservations | order_item_id, inventory_id?, incoming_stock_id?, shipment_id?, quantity, status, created_at, priority_at | quantity > 0, 정확히 하나의 재고 FK, 상태별 참조 검증 |
 | shipments | order_id, warehouse_id, scheduled_shipping_date (DATE), shipped_at?, delivered_at?, recovered_at?, status | 상태별 시각 조건, 주문/센터 일치 검증 |
 
-배송지 스냅샷은 orders에만 보관한다. 고객의 등록 주소 수정은 기존 주문에 영향을 주지 않는다. 상품 판매 중단은 INACTIVE로 처리한다. 기존 주문의 배송·취소는 계속 가능하다. 실제 금액 정산은 모의 결제 범위에서 후속 설계한다.
+배송지 스냅샷은 orders에만 보관한다. 고객의 등록 주소 수정은 기존 주문에 영향을 주지 않는다. 상품 판매 중단은 INACTIVE로 처리한다. 기존 주문의 배송·취소는 계속 가능하다. 모의 결제는 저장한 상품별 단가와 유효 수량의 곱을 합산한다. 실제 정산은 지원하지 않는다.
 
 ### 4.1 핵심 SQL 제약 예시 (전체 마이그레이션 아님)
 
@@ -165,14 +165,16 @@ RECEIVED/CANCELLED는 종료 상태. 정상 입고 시 기존 활성 예약 ID�
 | INTERCEPT_REQUESTED → DELIVERED | 중단 중 배송 완료가 확인됨 |
 | INTERCEPT_REQUESTED → RECOVERED | 실제 회수·검수 완료, 판매 가능 수량만 실물 증가, 취소량 확정 |
 
-Shipment는 결제 확정 후 생성하고 센터별/출고일별 묶음 단위를 표현한다. 미출고 예약에만 재할당 및 배송 연결 변경을 허용한다. 기존 Shipment의 예약이 모두 제거되면 CANCELLED, 일부만 제거되면 READY 유지 및 해당 수량만 용량 반환. 부족 예약은 READY에 그대로 연결하지 않고 계획을 재조정한다. 출고 이후 용량은 회수 여부와 무관하게 소비된 것으로 유지한다. 동일 예약은 한 Shipment에서만 전량 출고한다. 초기 회수는 Shipment 단위 전량 회수를 기준으로 한다(추가 범위 결정). 회수 실패 이후 반품·부분 회수·검수 불합격의 상세 기록 및 실제 환불은 3-9 후속 설계이며 기존 회수 가능 시 취소 정책을 제거하는 결정은 아니다.
+모의 승인 후 같은 거래에서 READY 배송을 생성한다. 기존 센터·날짜의 단일 예약은 HELD에서 CONFIRMED로 변경하며 배송을 연결한다. 다른 센터로 전량 이동하면 원본은 REALLOCATED, 날짜나 센터가 나뉘면 SUPERSEDED로 종료한다. 자식 행은 원래 priority_at을 이어받고 배송별 수량 합이 원본과 같아야 한다.
+
+Shipment는 센터별/출고일별 묶음 단위를 표현한다. 미출고 예약에만 재할당 및 배송 연결 변경을 허용한다. 기존 Shipment의 예약이 모두 제거되면 CANCELLED, 일부만 제거되면 READY 유지 및 해당 수량만 용량 반환. 부족 예약은 READY에 그대로 연결하지 않고 계획을 재조정한다. 출고 이후 용량은 회수 여부와 무관하게 소비된 것으로 유지한다. 동일 예약은 한 Shipment에서만 전량 출고한다. 초기 회수는 Shipment 단위 전량 회수를 기준으로 한다(추가 범위 결정). 회수 실패 이후 반품·부분 회수·검수 불합격의 상세 기록 및 실제 환불은 3-9 후속 설계이며 기존 회수 가능 시 취소 정책을 제거하는 결정은 아니다.
 
 ## 6. 수량 및 용량 불변식
 
 - 실물 재고: `available = physical_quantity - reserved_quantity`. reserved_quantity는 해당 출처 HELD/CONFIRMED 합계와 일치한다. 예정 재고도 종료 전 같은 원칙 적용. 출고 시 physical/reserved 동시 차감. 실제 회수 검수 전 재고 증가 없음.
 - 주문 상품: `effective = quantity - cancelled_quantity`. 활성 확보 + SHIPPED 수량 <= effective. SHIPPED는 배송 완료된 수량도 포함하며 회수 확정된 RECOVERED는 제외한다. 미충족량 = effective - 활성 확보 - SHIPPED. SHORTFALL은 미충족량 중 기존 우선권 보존분이며 중복 집계하지 않는다. 취소량과 RECOVERED/취소 이력은 같은 트랜잭션에서 일치시킨다.
 - 용량: `allocated_capacity`는 해당 센터·일자의 미출고 확보량 + 이미 출고하여 소비한 양. 임시 단계는 조회만, 결제에서 조건부 UPDATE로 확보. 출고 시 감소시키지 않는다. 출고 전 취소/부족/이전 시 미사용 양만 반환. 출고일 변경은 기존 날짜 용량 반환 및 새 날짜 확보를 원자적으로 처리하며 실제 출고 날짜와 확보 날짜가 맞아야 한다. 과거 용량으로 다른 날짜 출고 금지.
-- 결제 단계의 상위 2순위 재탐색 및 기존 권한 유지 정책은 이전 D-12 유지. 후보 우선순위 최신성·다중 센터 단위는 3-8에서 정한다.
+- 과거 D-12의 대체 한 곳 제한은 해제했다. 원본이 단일 행으로 전량 이동하면 REALLOCATED, 여러 센터나 날짜에 나뉘면 원센터 잔량과 관계없이 SUPERSEDED다. 분할한 각 행은 원본 priority_at을 유지하며 확정 수량 합계는 원본 수량과 같다.
 - 주문 관련 동시 전이는 동일 주문 행을 먼저 잠그는 방향으로 통일하고 필요 시 order_items 행을 잠근다. 주문 상품만 변경하는 경로도 공통 잠금 규칙을 우회하지 않는다. 여러 주문/재고/용량 행을 다루는 전체 잠금 순서와 교착 재시도는 3-7에서 결정한다. CHECK는 갱신 손실과 여러 행 합계를 방지하지 못한다.
 
 ## 7. 검증 계획 (미실행)

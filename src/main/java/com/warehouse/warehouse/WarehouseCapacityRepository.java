@@ -1,6 +1,7 @@
 package com.warehouse.warehouse;
 
 import java.time.LocalDate;
+import java.util.List;
 import java.util.Optional;
 
 import org.springframework.jdbc.core.simple.JdbcClient;
@@ -25,6 +26,12 @@ public class WarehouseCapacityRepository {
                 .param("capacityDate", capacityDate)
                 .query(WarehouseCapacity.class)
                 .optional();
+    }
+
+    public List<Long> lockByIds(List<Long> ids) {
+        if (ids.isEmpty()) return List.of();
+        return jdbc.sql("SELECT id FROM warehouse_capacities WHERE id IN (:ids) ORDER BY id FOR UPDATE")
+                .param("ids", ids).query(Long.class).list();
     }
 
     public int increaseAllocatedCapacity(long id, int quantity) {

@@ -9,6 +9,7 @@ import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Supplier;
 
 import com.warehouse.allocation.AllocationCandidateRepository;
 import com.warehouse.allocation.AllocationService;
@@ -40,10 +41,16 @@ public class OrderService {
         var demands = items.stream().map(item -> new AllocationService.Demand(item.productId(), item.quantity())).toList();
         String hash = hash(request, items);
 
+        return retry(() -> {
+            CandidateSelection selection = collectCandidates(customerId, request, demands);
+            return transaction.create(customerId, key, hash, request, demands, selection);
+        });
+    }
+
+    static StoredResponse retry(Supplier<StoredResponse> write) {
         for (int attempt = 0; ; attempt++) {
             try {
-                CandidateSelection selection = collectCandidates(customerId, request, demands);
-                return transaction.create(customerId, key, hash, request, demands, selection);
+                return write.get();
             } catch (RuntimeException failure) {
                 if (!retryable(failure)) throw failure;
                 if (attempt == 2) throw ApiException.temporary();
@@ -71,9 +78,13 @@ public class OrderService {
         StringBuilder canonical = new StringBuilder("POST\n/api/v1/orders\n").append(request.addressId())
                 .append('\n').append(request.deliveryDeadline()).append('\n');
         items.forEach(item -> canonical.append(item.productId()).append(':').append(item.quantity()).append('\n'));
+        return hash(canonical.toString());
+    }
+
+    static String hash(String canonical) {
         try {
             return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
-                    .digest(canonical.toString().getBytes(StandardCharsets.UTF_8)));
+                    .digest(canonical.getBytes(StandardCharsets.UTF_8)));
         } catch (NoSuchAlgorithmException failure) {
             throw new IllegalStateException("SHA-256 unavailable", failure);
         }

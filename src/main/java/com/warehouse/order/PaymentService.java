@@ -1,0 +1,19 @@
+package com.warehouse.order;
+
+import com.warehouse.idempotency.IdempotencyService.StoredResponse;
+import org.springframework.stereotype.Service;
+
+@Service
+public class PaymentService {
+
+    private final PaymentTransaction transaction;
+
+    public PaymentService(PaymentTransaction transaction) {
+        this.transaction = transaction;
+    }
+
+    public StoredResponse pay(long customerId, long orderId, String key) {
+        String hash = OrderService.hash("POST\n/api/v1/orders/" + orderId + "/payments");
+        return OrderService.retry(() -> transaction.pay(customerId, orderId, key, hash));
+    }
+}

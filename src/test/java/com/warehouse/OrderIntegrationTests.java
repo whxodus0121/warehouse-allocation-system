@@ -585,6 +585,117 @@ class OrderIntegrationTests {
         }
     }
 
+    @Test
+    void paymentUsesOrderSnapshotsAndReplaysWithoutLocationOrDuplicateShipment() throws Exception {
+        useDatabaseTimeForPayments();
+        String key = key();
+        long orderId = created(post(key, request(product, 4), customer(), true)).path("orderId").asLong();
+        long otherId = created(post(key(), request(product, 2), customer(), true)).path("orderId").asLong();
+        jdbc.sql("UPDATE products SET unit_price = 99 WHERE id=?").param(product).update();
+        jdbc.sql("UPDATE customer_addresses SET region_code='NO_ROUTE' WHERE id=?").param(addressId).update();
+
+        // The same key is valid for order creation and payment because the operations differ.
+        var first = pay(orderId, key, customer(), true);
+        assertThat(first.statusCode()).as(first.body()).isEqualTo(200);
+        assertThat(first.headers().firstValue("Location")).isEmpty();
+        var body = json.readTree(first.body());
+        assertThat(body.path("orderId").asLong()).isEqualTo(orderId);
+        assertThat(body.path("status").asString()).isEqualTo("CONFIRMED");
+        assertThat(body.path("amount").asDouble()).isEqualTo(50.0);
+        assertThat(body.path("shipmentIds").size()).isOne();
+
+        var replay = pay(orderId, key, customer(), true);
+        assertThat(replay.statusCode()).isEqualTo(200);
+        assertThat(replay.headers().firstValue("Location")).isEmpty();
+        assertThat(replay.body()).isEqualTo(first.body());
+        assertError(pay(otherId, key, customer(), true), 409, "IDEMPOTENCY_KEY_CONFLICT");
+        assertThat(keyCount(key)).isEqualTo(2);
+        assertThat(jdbc.sql("SELECT id FROM shipments WHERE order_id=? AND status='READY'")
+                .param(orderId).query(Long.class).single()).isEqualTo(body.path("shipmentIds").get(0).asLong());
+        assertThat(jdbc.sql("SELECT allocated_capacity FROM warehouse_capacities WHERE warehouse_id=?")
+                .param(warehouse).query(Integer.class).single()).isEqualTo(4);
+        assertThat(held(inventory)).isEqualTo(2);
+        assertThat(reserved(inventory)).isEqualTo(6);
+    }
+
+    @Test
+    void paymentRejectsNineAvailableAcrossTwoSubstitutesForTenHeldWithoutChangingOrder() throws Exception {
+        useDatabaseTimeForPayments();
+        String creationKey = key();
+        var order = created(post(creationKey, request(product, 10), customer(), true));
+        assertItem(order, 10, 10, 0);
+        long orderId = order.path("orderId").asLong();
+        var day = Instant.parse(order.path("deliveryDeadline").asString()).atZone(ZoneId.of("Asia/Seoul")).toLocalDate();
+        jdbc.sql("UPDATE warehouse_capacities SET capacity=0 WHERE warehouse_id=?").param(warehouse).update();
+        long incheon = warehouse(region, "ALTERNATIVE", 20, 10, day);
+        long bucheon = warehouse(region, "ALTERNATIVE", 25, 10, day);
+        long first = stock(incheon, product, 6);
+        long second = stock(bucheon, product, 3);
+        String snapshot = """
+                SELECT o.status, o.expires_at, o.delivery_deadline, r.id, r.status AS reservation_status,
+                       r.quantity, r.inventory_id, r.priority_at, r.shipment_id
+                FROM orders o JOIN order_items i ON i.order_id=o.id JOIN reservations r ON r.order_item_id=i.id
+                WHERE o.id=?
+                """;
+        var before = jdbc.sql(snapshot).param(orderId).query().singleRow();
+        String paymentKey = key();
+
+        assertError(pay(orderId, paymentKey, customer(), true), 409, "CAPACITY_UNAVAILABLE");
+
+        assertThat(jdbc.sql(snapshot).param(orderId).query().singleRow()).isEqualTo(before);
+        assertThat(held(inventory)).isEqualTo(10);
+        assertThat(List.of(reserved(inventory), reserved(first), reserved(second))).containsExactly(10, 0, 0);
+        assertThat(List.of(physical(inventory), physical(first), physical(second))).containsExactly(30, 6, 3);
+        assertThat(jdbc.sql("SELECT sum(allocated_capacity) FROM warehouse_capacities WHERE warehouse_id IN (?,?,?)")
+                .params(warehouse, incheon, bucheon).query(Long.class).single()).isZero();
+        assertThat(jdbc.sql("SELECT count(*) FROM shipments WHERE order_id=?").param(orderId).query(Long.class).single())
+                .isZero();
+        assertThat(keyCount(paymentKey)).isZero();
+        assertThat(keyCount(creationKey)).isOne();
+    }
+
+    @Test
+    void paymentRequiresOwnerCustomerCsrfAndKeyAndRejectsClientSuppliedDetails() throws Exception {
+        useDatabaseTimeForPayments();
+        long orderId = created(post(key(), request(product, 1), customer(), true)).path("orderId").asLong();
+        String key = key();
+        assertError(pay(orderId, key, null, true), 401, "UNAUTHENTICATED");
+        assertError(pay(orderId, key, basic("operator", OPERATOR_PASSWORD), true), 403, "FORBIDDEN");
+        assertError(pay(orderId, key, customer(), false), 403, "FORBIDDEN");
+        assertError(pay(orderId, key, basic("customer002", CUSTOMER_PASSWORD), true), 404, "RESOURCE_NOT_FOUND");
+        assertError(pay(orderId, null, customer(), true), 400, "INVALID_REQUEST");
+        var forged = HttpRequest.newBuilder(uri("/api/v1/orders/" + orderId + "/payments"))
+                .header("Content-Type", "application/json").header("Idempotency-Key", key)
+                .header("Authorization", customer()).header(csrfHeader, csrfToken)
+                .POST(HttpRequest.BodyPublishers.ofString("{\"customerId\":2,\"amount\":1}")).build();
+        assertError(client.send(forged, HttpResponse.BodyHandlers.ofString()), 400, "INVALID_REQUEST");
+        assertThat(keyCount(key)).isZero();
+        assertThat(jdbc.sql("SELECT status FROM orders WHERE id=?").param(orderId).query(String.class).single())
+                .isEqualTo("PENDING");
+        assertThat(held(inventory)).isOne();
+        assertThat(jdbc.sql("SELECT allocated_capacity FROM warehouse_capacities WHERE warehouse_id=?")
+                .param(warehouse).query(Integer.class).single()).isZero();
+        assertThat(jdbc.sql("SELECT count(*) FROM shipments WHERE order_id=?").param(orderId).query(Long.class).single())
+                .isZero();
+    }
+
+    private void useDatabaseTimeForPayments() {
+        var now = jdbc.sql("SELECT clock_timestamp()").query(java.time.OffsetDateTime.class).single().toInstant();
+        clock.set(now);
+        var tomorrow = now.atZone(ZoneId.of("Asia/Seoul")).toLocalDate().plusDays(1);
+        jdbc.sql("UPDATE warehouse_capacities SET capacity_date=? WHERE warehouse_id=?")
+                .params(tomorrow, warehouse).update();
+    }
+
+    private HttpResponse<String> pay(long orderId, String key, String auth, boolean csrf) throws Exception {
+        var builder = HttpRequest.newBuilder(uri("/api/v1/orders/" + orderId + "/payments"))
+                .timeout(Duration.ofSeconds(30)).POST(HttpRequest.BodyPublishers.noBody());
+        if (key != null) builder.header("Idempotency-Key", key);
+        if (auth != null) builder.header("Authorization", auth);
+        if (csrf) builder.header(csrfHeader, csrfToken);
+        return client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
     private long address(long owner) {
         return jdbc.sql("""
                 INSERT INTO customer_addresses(customer_id, recipient_name, phone_number, address, postal_code, region_code)

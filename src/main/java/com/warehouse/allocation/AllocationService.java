@@ -92,7 +92,7 @@ public class AllocationService {
         return best;
     }
 
-    private boolean better(Plan candidate, Plan current, List<Demand> demands) {
+    boolean better(Plan candidate, Plan current, List<Demand> demands) {
         int quantity = Long.compare(total(candidate), total(current));
         if (quantity != 0) return quantity > 0;
         int complete = Long.compare(completeItems(candidate, demands), completeItems(current, demands));
@@ -193,6 +193,10 @@ public class AllocationService {
 
     private boolean canShip(Candidate candidate, Instant now, Instant deadline) {
         if (candidate.availableQuantity() <= 0 || candidate.availableCapacity() <= 0) return false;
+        return meetsDeadline(candidate, now, deadline);
+    }
+
+    static boolean meetsDeadline(Candidate candidate, Instant now, Instant deadline) {
         Instant ready = now.plus(30, ChronoUnit.MINUTES);
         Instant opening = candidate.capacityDate().atTime(LocalTime.of(9, 0)).atZone(BUSINESS_ZONE).toInstant();
         Instant closing = candidate.capacityDate().atTime(LocalTime.of(18, 0)).atZone(BUSINESS_ZONE).toInstant();
