@@ -45,16 +45,16 @@ public class ReservationService {
     @Transactional(propagation = Propagation.MANDATORY)
     public void expireHeldForOrder(long orderId) {
         var before = expiration.find(orderId, false);
-        var incomingIds = validateHeld(before).stream().map(ReservationExpirationRepository.Row::incomingStockId)
+        var incomingIds = validatePending(before).stream().map(ReservationExpirationRepository.Row::incomingStockId)
                 .filter(Objects::nonNull).distinct().sorted().toList();
         var incoming = Set.copyOf(inventory.lockIncoming(incomingIds));
-        // A receipt never takes the order lock. It may have moved HELD rows to physical stock.
+        // A normal receipt can move HELD rows without taking the order lock.
         if (!incomingIds.isEmpty()) before = expiration.find(orderId, false);
-        var held = validateHeld(before);
+        var held = validatePending(before);
         if (held.stream().anyMatch(row -> row.incomingStockId() != null && !incoming.contains(row.incomingStockId()))) {
             throw new IllegalStateException("Incoming reservation changed during expiration");
         }
-        var inventoryIds = held.stream().map(ReservationExpirationRepository.Row::inventoryId)
+        var inventoryIds = held.stream().map(row -> row.shortfall() ? row.originInventoryId() : row.inventoryId())
                 .filter(Objects::nonNull).distinct().sorted().toList();
         if (!inventory.lockCandidates(inventoryIds).equals(inventoryIds)) {
             throw new IllegalStateException("Missing inventory for expiration");
@@ -70,20 +70,24 @@ public class ReservationService {
         Map<StockSource, Integer> released = new TreeMap<>();
         for (var row : held) {
             int quantity = expiration.expire(row);
-            released.merge(row.source(), quantity, Math::addExact);
+            if (!row.shortfall()) released.merge(row.source(), quantity, Math::addExact);
         }
         for (var entry : released.entrySet()) {
             if (!inventory.release(entry.getKey(), entry.getValue())) {
                 throw new IllegalStateException("Reserved inventory quantity insufficient for expiration");
             }
         }
+        expiration.cancelJobs(held.stream().filter(ReservationExpirationRepository.Row::shortfall)
+                .map(ReservationExpirationRepository.Row::id).toList());
     }
 
-    private List<ReservationExpirationRepository.Row> validateHeld(List<ReservationExpirationRepository.Row> rows) {
+    private List<ReservationExpirationRepository.Row> validatePending(List<ReservationExpirationRepository.Row> rows) {
         Map<Long, Long> quantities = new HashMap<>();
         for (var row : rows) {
             if (HISTORICAL.contains(row.status())) continue;
-            if (!"HELD".equals(row.status()) || (row.inventoryId() == null) == (row.incomingStockId() == null)
+            if ((!row.shortfall() && !"HELD".equals(row.status()))
+                    || (row.shortfall() && row.originInventoryId() == null)
+                    || (row.inventoryId() == null) == (row.incomingStockId() == null)
                     || row.shipmentId() != null || row.quantity() <= 0
                     || !Objects.equals(row.sourceProductId(), row.productId())) {
                 throw new IllegalStateException("Unsupported reservation state or source for expiration");
@@ -93,6 +97,6 @@ public class ReservationService {
                 throw new IllegalStateException("Held reservation quantity exceeds order item quantity");
             }
         }
-        return rows.stream().filter(row -> "HELD".equals(row.status())).toList();
+        return rows.stream().filter(row -> row.shortfall() || "HELD".equals(row.status())).toList();
     }
 }

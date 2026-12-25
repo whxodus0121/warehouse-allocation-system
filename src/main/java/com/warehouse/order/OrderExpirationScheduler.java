@@ -5,7 +5,6 @@ import java.util.concurrent.TimeUnit;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 @Component
@@ -30,11 +29,6 @@ public class OrderExpirationScheduler {
     }
 
     public record RunSummary(int pages, int read, int expired, int skipped, int failed) {}
-
-    @Scheduled(fixedDelayString = "${warehouse.expiration.fixed-delay-ms:10000}")
-    public void scheduled() {
-        runOnce();
-    }
 
     // No outer transaction: each candidate completes or rolls back before the next one starts.
     public synchronized RunSummary runOnce() {

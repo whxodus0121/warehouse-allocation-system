@@ -7,6 +7,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import com.warehouse.allocation.AllocationService.Allocation;
@@ -33,6 +34,11 @@ public class PaymentPlanner {
     }
 
     public List<Part> plan(List<Hold> holds, List<Candidate> candidates, Instant now, Instant deadline) {
+        return plan(holds, candidates, now, deadline, Set.of());
+    }
+
+    public List<Part> plan(List<Hold> holds, List<Candidate> candidates, Instant now, Instant deadline,
+            Set<Long> readyCapacityIds) {
         var routes = candidates.stream().filter(c -> c.availableCapacity() > 0
                         && AllocationService.meetsDeadline(c, now, deadline))
                 .sorted(Comparator.comparing(Candidate::capacityDate).thenComparingLong(Candidate::warehouseId).thenComparing(AllocationService.sourceOrder()))
@@ -81,7 +87,8 @@ public class PaymentPlanner {
             var available = options.getOrDefault(hold.productId(), List.of()).stream()
                     .filter(c -> !c.source().equals(hold.source()) && stock.get(c.source()) > 0
                             && capacity.get(c.capacityId()) > 0).toList();
-            var replacement = bestReplacement(hold, missing.get(hold), available, capacity, stock, parts, deadline);
+            var replacement = bestReplacement(hold, missing.get(hold), available, capacity, stock, parts, deadline,
+                    readyCapacityIds);
             if (replacement.isEmpty()) throw unavailable();
             for (var part : replacement) consume(part, capacity, stock);
             parts.addAll(replacement);
@@ -90,9 +97,12 @@ public class PaymentPlanner {
     }
 
     private List<Part> bestReplacement(Hold hold, int needed, List<Candidate> available,
-            Map<Long, Integer> capacity, Map<StockSource, Integer> stock, List<Part> assigned, Instant deadline) {
+            Map<Long, Integer> capacity, Map<StockSource, Integer> stock, List<Part> assigned, Instant deadline,
+            Set<Long> readyCapacityIds) {
         var demands = List.of(new Demand(hold.productId(), needed));
         Map<Long, BigDecimal> existing = new HashMap<>();
+        // READY departures are already paid for. Their distance is constant across recovery alternatives.
+        readyCapacityIds.forEach(id -> existing.put(id, BigDecimal.ZERO));
         for (var part : assigned) existing.put(part.route().capacityId(), part.route().distanceKm());
         var preference = Comparator.comparing(Candidate::primaryRegion).reversed()
                 .thenComparing(c -> !existing.containsKey(c.capacityId()))
@@ -116,7 +126,7 @@ public class PaymentPlanner {
                     var parts = fill(hold, needed, trial, new HashMap<>(capacity), new HashMap<>(stock));
                     if (parts.stream().mapToInt(Part::quantity).sum() != needed) continue;
                     var distances = new HashMap<>(existing);
-                    for (var part : parts) distances.put(part.route().capacityId(), part.route().distanceKm());
+                    for (var part : parts) distances.putIfAbsent(part.route().capacityId(), part.route().distanceKm());
                     var transfers = parts.stream().map(p -> new Allocation(p.route().source(),
                             hold.productId(), p.quantity())).toList();
                     var score = new Plan(deadline, transfers, distances.size(),

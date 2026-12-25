@@ -1,6 +1,6 @@
 # 다중 물류센터 주문·재고 할당 시스템 — DB 및 상태 전이 설계
 
-> **후속 결정** · 11개는 최초 논리 모델이다. 멱등 키와 배송 권역을 포함한 핵심 기준은 13개다. 부분 반품은 심화 설계에서 다룬다. 이 문서의 초안과 충돌할 경우 [3-8~3-10 최신 기준](allocation-recovery-test-plan.md)을 적용한다.
+> **후속 결정** · 11개는 최초 논리 모델이다. 멱등 키와 배송 권역을 포함한 핵심 13개에 V2 복구 작업 1개를 추가해 현재 업무 테이블은 14개다. 부분 반품은 심화 설계에서 다룬다. 이 문서의 초안과 충돌할 경우 [3-8~3-10 최신 기준](allocation-recovery-test-plan.md)을 적용한다.
 
 > 2026-12-15 | 상세 설계 3-4, 3-5 | 구현 전 설계 기준안
 
@@ -160,7 +160,20 @@ stateDiagram-v2
 | HELD·CONFIRMED | incoming_stock_id를 비우고 inventory_id 지정 | ID, 상태, 수량, created_at, priority_at, 배송 연결 |
 | 종료 예약 및 주문·배송·용량 | 변경 없음 | 과거 출처, 주문 상태와 기한, 계획한 출고량 |
 
-RECEIVED/CANCELLED는 종료 상태. 정상 입고 시 기존 활성 예약 ID를 유지하며 출처를 실물로 전환한다. 실제 입고량이 활성 예약량보다 적으면 현재는 409로 거부한다. priority_at, id 순서로 가능한 수량만 이전하고 부족을 SHORTFALL로 남기는 동작은 후속 설계다. 남은 예정 물량은 별도 신규 입고 건으로 관리한다. 실제 입고량이 더 많다면 검수된 초과분을 가용 재고로 반영한다. 종료 시 예정 예약량은 0. 입고량 반영, 예약 이전/분리, 입고 상태 변경은 같은 트랜잭션으로 처리한다. 이후 대체 탐색·고객 선택은 재시도 가능한 후속 흐름으로 다룬다. 고객 간 교환은 BD-07의 교차 거리/운영 조건 및 양쪽 납기를 만족할 때만 원자적으로 실행한다.
+RECEIVED/CANCELLED는 종료 상태다. 검수량 q가 활성 예약량 h보다 작을 때도 입고를 완료한다. 실물과 실물 예약량은 각각 q만큼 증가하고 예정 예약량은 0이 된다. CONFIRMED부터, 이후 HELD 순으로 각 상태 안에서 priority_at과 예약 ID 오름차순으로 배분한다. 실제 배정이 0이면 기존 예약을 SHORTFALL로 바꾸고 배송 연결을 제거한다. 일부 배정이면 원본을 SUPERSEDED 이력으로 보존하고 확보분과 부족분을 분리한다. 부족분의 incoming_stock_id는 원센터·상품을 찾는 과거 출처다. 부족한 확정 수량만큼 용량을 돌려주고 CONFIRMED가 하나도 남지 않은 READY만 CANCELLED로 전환한다.
+
+#### V2 재할당 작업
+
+[마이그레이션](../../src/main/resources/db/migration/V2__reallocation_jobs.sql)은 기존 테이블과 시드를 재생성하지 않는다. reallocation_jobs.reservation_id는 FK이자 UNIQUE다. 부족 수량은 예약에서 읽는다. PENDING만 (next_retry_at, id) 부분 인덱스로 탐색한다. RECEIVED 원센터·상품과 SHORTFALL 출처별 부분 인덱스는 보호량 조회를 지원한다.
+
+| 상태 | 의미 |
+| --- | --- |
+| PENDING | 최초 실행, 자원 대기 또는 일시 오류 후 재시도. completed_at은 NULL |
+| COMPLETED | 부족분 전량 대체, 기존 부족 행은 REALLOCATED 또는 분리 시 SUPERSEDED |
+| FAILED | 정합성 오류, 시도 소진 또는 배송 기한 경과. 부족 권리는 남겨 담당자 검토 |
+| CANCELLED | 주문 취소·만료 또는 대상 예약 종료 |
+
+종료 시 completed_at을 기록한다. retry_count는 오류 횟수이며 자원 대기와 구별한다. last_error에는 고정 코드만 넣는다. 만료 거래는 SHORTFALL도 EXPIRED로 전환하고 남은 작업을 종료하되 실제 재고 반환량에는 HELD만 포함한다.
 
 ### 5.4 Shipment
 

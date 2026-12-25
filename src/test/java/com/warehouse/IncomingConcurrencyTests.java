@@ -13,6 +13,7 @@ import javax.sql.DataSource;
 
 import com.warehouse.common.ApiException;
 import com.warehouse.idempotency.IdempotencyService.StoredResponse;
+import com.warehouse.inventory.ReallocationScheduler;
 import com.warehouse.inventory.ReceiptService;
 import com.warehouse.order.CreateOrderRequest;
 import com.warehouse.order.CreateOrderResponse;
@@ -43,6 +44,7 @@ class IncomingConcurrencyTests {
     @Autowired DataSource dataSource;
     @Autowired OrderService orders;
     @Autowired ReceiptService receipts;
+    @Autowired ReallocationScheduler recovery;
     @Autowired PaymentService payments;
     @Autowired OrderExpirationTransaction expiration;
     @Autowired ObjectMapper json;
@@ -250,6 +252,215 @@ class IncomingConcurrencyTests {
         assertReceived(17, 0);
     }
 
+    @Test
+    void orderWaitingForShortReceiptCannotReuseItsLot() throws Exception {
+        heldOrder();
+        var result = race("SELECT pg_backend_pid() FROM inventory WHERE id=? FOR UPDATE", stock,
+                "from inventory", () -> receive(incoming, "short", 2),
+                "from incoming_stocks", () -> create("late", 2));
+        assertThat(result.first().status()).isEqualTo(200);
+        assertThat(result.waiting().items().getFirst().shortageQuantity()).isEqualTo(2);
+        assertShortReceipt(2, 2, 1);
+    }
+
+    @Test
+    void shortReceiptRechecksPaymentAfterWaitingForOrder() throws Exception {
+        long order = heldOrder();
+        var result = behindReservation(() -> payments.pay(data.customer, order, "pay"),
+                "from orders", () -> receive(incoming, "short", 2));
+        assertThat(result.first().status()).isEqualTo(200);
+        assertThat(result.waiting().status()).isEqualTo(200);
+        assertThat(data.status(order)).isEqualTo("CONFIRMED");
+        assertThat(data.allocated(data.warehouse)).isEqualTo(2);
+        assertThat(count("""
+                SELECT sum(r.quantity) FROM reservations r JOIN shipments s ON s.id=r.shipment_id
+                WHERE r.status='CONFIRMED' AND s.status='READY' AND r.inventory_id IS NOT NULL
+                """)).isEqualTo(2);
+        assertShortReceipt(2, 2, 1);
+    }
+
+    @Test
+    void shortReceiptRechecksExpirationAndCreatesNoWorkForExpiredRights() throws Exception {
+        long order = heldOrder();
+        makeDue(order);
+        var result = behindReservation(() -> expiration.expire(order),
+                "from orders", () -> receive(incoming, "short", 2));
+        assertThat(result.first()).isTrue();
+        assertThat(result.waiting().status()).isEqualTo(200);
+        assertThat(data.status(order)).isEqualTo("EXPIRED");
+        assertThat(count("SELECT sum(quantity) FROM reservations WHERE status='EXPIRED'")).isEqualTo(4);
+        assertThat(count("SELECT count(*) FROM reallocation_jobs")).isZero();
+        assertReceived(2, 0, 1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {4, 2})
+    void newOrderDuringReceiptForcesFreshTransactionForNormalAndShortPredictions(int received) throws Exception {
+        heldOrder();
+        // The second order holds the incoming row, but its two additional units are still invisible.
+        var result = race("SELECT pg_backend_pid() FROM inventory WHERE id=? FOR UPDATE", stock,
+                "from inventory", () -> create("second", 2),
+                "from incoming_stocks", () -> receive(incoming, "short", received));
+        assertThat(result.first().paymentAvailable()).isTrue();
+        assertThat(result.waiting().status()).isEqualTo(200);
+        // The key was first claimed in the blocked transaction. Its final writer must be a new transaction.
+        assertThat(result.waitingXid()).isNotBlank();
+        assertThat(jdbc.sql("SELECT xmin::text FROM idempotency_keys WHERE request_key='short'")
+                .query(String.class).single()).isNotEqualTo(result.waitingXid());
+        assertThat(jdbc.sql("""
+                SELECT r.quantity FROM reservations r JOIN order_items oi ON oi.id=r.order_item_id
+                WHERE oi.order_id=? AND r.status='SHORTFALL'
+                """).param(result.first().orderId()).query(Integer.class).single()).isEqualTo(2);
+        assertShortReceipt(received, 6 - received, received == 4 ? 1 : 2);
+    }
+
+    @Test
+    void newOrderCannotConsumeProtectedStockWhileRecoveryWaits() throws Exception {
+        long job = createShortfall();
+        replenish(4);
+        // Lock a higher-ID candidate so the order pauses after locking the protected row.
+        long otherStock = alternative(0);
+        var result = race("SELECT pg_backend_pid() FROM inventory WHERE id=? FOR UPDATE", otherStock,
+                "from inventory", () -> create("new", 4), "from inventory", () -> {
+                    recovery.process(job);
+                    return null;
+                });
+        assertThat(result.first().items().getFirst().shortageQuantity()).isEqualTo(4);
+        assertRecovered(stock);
+    }
+
+    @Test
+    void recoveryElsewhereAndReceiptAtOriginCannotDoubleReserve() throws Exception {
+        long job = createShortfall();
+        long otherStock = alternative(4);
+        long next = schedule(4);
+        // The incoming row may be received, but is no longer an eligible scheduled supply.
+        jdbc.sql("UPDATE incoming_stocks SET expected_arrival_at=clock_timestamp()-interval '1 hour' WHERE id=?")
+                .param(next).update();
+        var result = race("SELECT pg_backend_pid() FROM reservations WHERE incoming_stock_id=? FOR UPDATE",
+                incoming, "from reservations", () -> {
+                    recovery.process(job);
+                    return null;
+                }, "from inventory", () -> receive(next, "supply", 4));
+        assertThat(result.waiting().status()).isEqualTo(200);
+        assertRecovered(otherStock);
+        assertThat(data.physical(stock)).isEqualTo(4);
+        assertThat(data.reserved(stock)).isZero();
+        assertThat(create("after", 4).paymentAvailable()).isTrue();
+        assertThat(data.reserved(stock)).isEqualTo(4);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void workerSkipsOrderOwnedByWorkerOrExpiration(boolean expiring) throws Exception {
+        long job = createShortfall();
+        replenish(4);
+        long order = count("SELECT id FROM orders");
+        if (expiring) makeDue(order);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor();
+             var blocker = dataSource.getConnection()) {
+            int pid = lock(blocker, "SELECT pg_backend_pid() FROM reservations WHERE incoming_stock_id=? FOR UPDATE",
+                    incoming);
+            var first = executor.submit(() -> {
+                if (expiring) assertThat(expiration.expire(order)).isTrue();
+                else recovery.process(job);
+            });
+            try {
+                awaitWaiter(pid, "from reservations");
+                // A second worker must return before the leading transaction can complete.
+                executor.submit(() -> recovery.process(job)).get(5, TimeUnit.SECONDS);
+                assertThat(count("SELECT count(*) FROM reallocation_jobs WHERE status='PENDING' AND retry_count=0"))
+                        .isOne();
+            } finally {
+                blocker.rollback();
+            }
+            first.get(15, TimeUnit.SECONDS);
+        }
+        if (expiring) {
+            assertThat(data.status(order)).isEqualTo("EXPIRED");
+            assertThat(count("SELECT count(*) FROM reallocation_jobs WHERE status='CANCELLED'")).isOne();
+            assertThat(count("SELECT sum(quantity) FROM reservations WHERE status='EXPIRED'")).isEqualTo(4);
+            assertThat(data.reserved(stock)).isZero();
+            assertThat(create("after", 4).paymentAvailable()).isTrue();
+        } else {
+            assertRecovered(stock);
+        }
+    }
+
+    @Test
+    void lockedJobIsSkippedWithoutReservingOrSchedulingFailure() throws Exception {
+        long job = createShortfall();
+        replenish(4);
+        try (var executor = Executors.newVirtualThreadPerTaskExecutor();
+             var blocker = dataSource.getConnection()) {
+            lock(blocker, "SELECT pg_backend_pid() FROM reallocation_jobs WHERE id=? FOR UPDATE", job);
+            try {
+                executor.submit(() -> recovery.process(job)).get(5, TimeUnit.SECONDS);
+                assertThat(count("SELECT count(*) FROM reallocation_jobs WHERE status='PENDING' AND retry_count=0"))
+                        .isOne();
+                assertThat(data.reserved(stock)).isZero();
+            } finally {
+                blocker.rollback();
+            }
+        }
+        recovery.process(job);
+        assertRecovered(stock);
+    }
+
+    private void makeDue(long order) {
+        jdbc.sql("""
+                UPDATE orders SET created_at=statement_timestamp()-interval '11 minutes',
+                    expires_at=statement_timestamp()-interval '1 minute' WHERE id=?
+                """).param(order).update();
+    }
+
+    private void assertShortReceipt(int received, int missing, int jobs) {
+        assertThat(count("SELECT count(*) FROM incoming_stocks WHERE status='RECEIVED' AND reserved_quantity=0"))
+                .isOne();
+        assertThat(data.physical(stock)).isEqualTo(received);
+        assertThat(data.reserved(stock)).isEqualTo(received);
+        assertThat(count("SELECT coalesce(sum(quantity),0) FROM reservations WHERE status IN ('HELD','CONFIRMED')"))
+                .isEqualTo(received);
+        assertThat(count("SELECT count(*) FROM reallocation_jobs WHERE status='PENDING'")).isEqualTo(jobs);
+        assertThat(count("""
+                SELECT sum(r.quantity) FROM reservations r JOIN reallocation_jobs j ON j.reservation_id=r.id
+                WHERE r.status='SHORTFALL' AND r.incoming_stock_id IS NOT NULL AND r.shipment_id IS NULL
+                """)).isEqualTo(missing);
+    }
+
+    private long createShortfall() {
+        heldOrder();
+        assertThat(receive(incoming, "short", 0).status()).isEqualTo(200);
+        assertShortReceipt(0, 4, 1);
+        return count("SELECT id FROM reallocation_jobs");
+    }
+
+    private void replenish(int quantity) {
+        assertThat(receive(schedule(quantity), "supply", quantity).status()).isEqualTo(200);
+    }
+
+    private long alternative(int quantity) {
+        long warehouse = data.warehouse();
+        jdbc.sql("""
+                INSERT INTO warehouse_delivery_regions(warehouse_id,region_code,distance_km,estimated_minutes,region_type)
+                VALUES (?, 'TEST', 10, 40, 'ALTERNATIVE')
+                """).param(warehouse).update();
+        jdbc.sql("""
+                UPDATE warehouse_capacities
+                SET capacity_date=(clock_timestamp() AT TIME ZONE 'Asia/Seoul')::date + 1, allocated_capacity=0
+                WHERE warehouse_id=?
+                """).param(warehouse).update();
+        return data.stock(warehouse, data.product, quantity, 0);
+    }
+
+    private void assertRecovered(long target) {
+        assertThat(count("SELECT count(*) FROM reallocation_jobs WHERE status='COMPLETED'")).isOne();
+        assertThat(count("SELECT count(*) FROM reservations WHERE status='SHORTFALL'")).isZero();
+        assertThat(count("SELECT sum(quantity) FROM reservations WHERE status='HELD'")).isEqualTo(4);
+        assertThat(count("SELECT sum(reserved_quantity) FROM inventory")).isEqualTo(4);
+        assertThat(data.reserved(target)).isEqualTo(4);
+    }
+
     private long schedule(int quantity) {
         return jdbc.sql("""
                 INSERT INTO incoming_stocks(warehouse_id, product_id, expected_quantity, expected_arrival_at, status)
@@ -276,7 +487,7 @@ class IncomingConcurrencyTests {
         return receipts.receive("operator", id, key, quantity);
     }
 
-    private record Race<F, T>(F first, T waiting) {}
+    private record Race<F, T>(F first, T waiting, String waitingXid) {}
 
     private <T> Race<StoredResponse, T> duringReceipt(String waitingSql, Callable<T> competitor) throws Exception {
         var result = race("SELECT pg_backend_pid() FROM inventory WHERE id=? FOR UPDATE", stock,
@@ -299,14 +510,17 @@ class IncomingConcurrencyTests {
             int pid = lock(blocker, lockSql, id);
             var leading = executor.submit(first);
             Future<T> waiting;
+            String waitingXid;
             try {
                 int firstPid = awaitWaiter(pid, firstSql);
                 waiting = executor.submit(competitor);
-                awaitWaiter(firstPid, waitingSql);
+                int waitingPid = awaitWaiter(firstPid, waitingSql);
+                waitingXid = jdbc.sql("SELECT coalesce(backend_xid::text, '') FROM pg_stat_activity WHERE pid=?")
+                        .param(waitingPid).query(String.class).single();
             } finally {
                 blocker.rollback();
             }
-            return new Race<>(leading.get(15, TimeUnit.SECONDS), waiting.get(15, TimeUnit.SECONDS));
+            return new Race<>(leading.get(15, TimeUnit.SECONDS), waiting.get(15, TimeUnit.SECONDS), waitingXid);
         }
     }
 

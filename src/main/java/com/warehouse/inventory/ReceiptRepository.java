@@ -1,5 +1,6 @@
 package com.warehouse.inventory;
 
+import java.time.OffsetDateTime;
 import java.util.List;
 
 import com.warehouse.common.ApiException;
@@ -17,7 +18,13 @@ class ReceiptRepository {
     }
 
     record Incoming(long id, long warehouseId, long productId, int expectedQuantity, int reservedQuantity, String status) {}
-    record ActiveReservation(int quantity, boolean valid) {}
+    record ActiveReservation(long id, long orderItemId, Long shipmentId, String status,
+            OffsetDateTime priorityAt, int quantity, boolean valid) {}
+
+    boolean expectsShortage(long incomingId, int received) {
+        return jdbc.sql("SELECT reserved_quantity > ? FROM incoming_stocks WHERE id = ?")
+                .params(received, incomingId).query(Boolean.class).optional().orElseThrow(ApiException::notFound);
+    }
 
     Incoming lockIncoming(long id) {
         return jdbc.sql("""
@@ -39,9 +46,10 @@ class ReceiptRepository {
     }
 
     List<ActiveReservation> lockReservations(Incoming incoming) {
-        // Read order item and shipment metadata only. Receipt never changes the customer's entitlement.
+        // Only the shortage path separately locks the related orders, items and shipments.
         return jdbc.sql("""
-                SELECT r.quantity, (r.status IN ('HELD', 'CONFIRMED') AND r.inventory_id IS NULL
+                SELECT r.id, r.order_item_id, r.shipment_id, r.status, r.priority_at,
+                    r.quantity, (r.status IN ('HELD', 'CONFIRMED') AND r.inventory_id IS NULL
                     AND oi.product_id = ? AND r.quantity <= oi.quantity - oi.cancelled_quantity
                     AND (r.shipment_id IS NULL OR (s.order_id = oi.order_id AND s.warehouse_id = ?
                         AND s.status = 'READY'))) AS valid

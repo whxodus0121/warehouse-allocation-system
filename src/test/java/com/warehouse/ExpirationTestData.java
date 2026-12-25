@@ -17,7 +17,7 @@ final class ExpirationTestData {
         assertThat(jdbc.sql("SELECT current_database()").query(String.class).single())
                 .isEqualTo("warehouse_expiration_test");
         jdbc.sql("""
-                TRUNCATE reservations, shipments, order_items, orders, inventory, incoming_stocks,
+                TRUNCATE reallocation_jobs, reservations, shipments, order_items, orders, inventory, incoming_stocks,
                     warehouse_capacities, warehouse_delivery_regions, warehouses, products,
                     customer_addresses, customers, idempotency_keys RESTART IDENTITY
                 """).update();

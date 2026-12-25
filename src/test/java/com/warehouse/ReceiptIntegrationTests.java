@@ -131,12 +131,128 @@ class ReceiptIntegrationTests {
     }
 
     @Test
-    void shortDeliveryLeavesNoPartialTransferOrIdempotencyClaim() {
+    void partialDeliverySplitsHeldReservationAndReplaysReceiptOnlyOnce() {
+        long id = inbound(8, 12);
+        var orders = snapshot("orders", "order_items", "shipments", "warehouse_capacities");
+        var result = receipts.receive("operator", id, "short", 19);
+        assertThat(result.status()).isEqualTo(200);
+        var body = json.readTree(result.body());
+        assertThat(body.path("transferredQuantity").asInt()).isEqualTo(19);
+        assertReceipt(id, body.path("inventoryId").asLong(), 19, 0, 19);
+        assertThat(snapshot("orders", "order_items", "shipments", "warehouse_capacities")).isEqualTo(orders);
+        assertThat(number("SELECT quantity FROM reservations WHERE status='SUPERSEDED'")).isEqualTo(8);
+        assertThat(number("SELECT quantity FROM reservations WHERE status='HELD'")).isEqualTo(7);
+        assertThat(number("SELECT quantity FROM reservations WHERE status='CONFIRMED'")).isEqualTo(12);
+        assertThat(number("""
+                SELECT count(DISTINCT priority_at) FROM reservations
+                WHERE status IN ('HELD','SHORTFALL','SUPERSEDED')
+                """)).isOne();
+        assertThat(number("""
+                SELECT quantity FROM reservations r JOIN reallocation_jobs j ON j.reservation_id=r.id
+                WHERE j.status='PENDING' AND r.status='SHORTFALL' AND r.incoming_stock_id IS NOT NULL
+                """)).isOne();
+        var committed = allRows();
+        assertThat(receipts.receive("operator", id, "short", 19)).isEqualTo(result);
+        reject(id, "short", 20, "IDEMPOTENCY_KEY_CONFLICT");
+        reject(id, "other", 19, "INVALID_STATE");
+        assertThat(allRows()).isEqualTo(committed);
+    }
+
+    @Test
+    void confirmedOrdersTakePrecedenceEvenOverOlderUnpaidReservations() {
+        long id = inbound(0, 0);
+        jdbc.sql("UPDATE incoming_stocks SET expected_quantity=100,reserved_quantity=100").update();
+        jdbc.sql("UPDATE warehouse_capacities SET allocated_capacity=0").update();
+        reserve(id, 30, true);
+        reserve(id, 20, false);
+        reserve(id, 30, true);
+        reserve(id, 20, false);
+        jdbc.sql("UPDATE reservations SET priority_at=priority_at-interval '3 minutes' WHERE status='HELD'").update();
+        var unchanged = snapshot("orders", "order_items", "shipments", "warehouse_capacities");
+        var result = receipts.receive("operator", id, "split", 60);
+        assertThat(result.status()).isEqualTo(200);
+        assertThat(jdbc.sql("SELECT status FROM reservations ORDER BY id").query(String.class).list())
+                .containsExactly("CONFIRMED", "SHORTFALL", "CONFIRMED", "SHORTFALL");
+        assertThat(number("SELECT sum(quantity) FROM reservations WHERE status='SHORTFALL'")).isEqualTo(40);
+        assertThat(number("SELECT count(*) FROM reallocation_jobs")).isEqualTo(2);
+        assertThat(number("SELECT physical_quantity FROM inventory")).isEqualTo(60);
+        assertThat(number("SELECT reserved_quantity FROM inventory")).isEqualTo(60);
+        assertThat(number("SELECT reserved_quantity FROM incoming_stocks")).isZero();
+        assertThat(snapshot("orders", "order_items", "shipments", "warehouse_capacities")).isEqualTo(unchanged);
+    }
+
+    @Test
+    void sameStatusUsesPriorityTimeThenIdAndReturnsOnlyLostCapacity() {
+        long id = inbound(0, 0);
+        jdbc.sql("UPDATE incoming_stocks SET reserved_quantity=15").update();
+        jdbc.sql("UPDATE warehouse_capacities SET allocated_capacity=0").update();
+        for (int i = 0; i < 3; i++) reserve(id, 5, true);
+        jdbc.sql("""
+                UPDATE reservations SET priority_at=statement_timestamp() -
+                    CASE WHEN id=1 THEN interval '1 minute' ELSE interval '2 minutes' END
+                """).update();
+        var orders = snapshot("orders", "order_items");
+        receipts.receive("operator", id, "rank", 7);
+        assertThat(jdbc.sql("SELECT status FROM reservations ORDER BY id").query(String.class).list())
+                .containsExactly("SHORTFALL", "CONFIRMED", "SUPERSEDED", "CONFIRMED", "SHORTFALL");
+        assertThat(jdbc.sql("SELECT status FROM shipments ORDER BY id").query(String.class).list())
+                .containsExactly("CANCELLED", "READY", "READY");
+        assertThat(number("SELECT quantity FROM reservations WHERE shipment_id=3 AND status='CONFIRMED'")).isEqualTo(2);
+        assertThat(number("SELECT shipment_id FROM reservations WHERE id=3 AND status='SUPERSEDED'")).isEqualTo(3);
+        assertThat(data.allocated(data.warehouse)).isEqualTo(7);
+        assertThat(number("SELECT sum(quantity) FROM reservations WHERE status='SHORTFALL'")).isEqualTo(8);
+        assertThat(snapshot("orders", "order_items")).isEqualTo(orders);
+    }
+
+    @Test
+    void unpaidOrderPastExpiryCannotTakeUnitsBeforeSchedulerRuns() {
+        long id = inbound(3, 0);
+        reserve(id, 2, false);
+        jdbc.sql("UPDATE incoming_stocks SET reserved_quantity=5").update();
+        jdbc.sql("""
+                UPDATE orders SET created_at=statement_timestamp()-interval '11 minutes',
+                    expires_at=statement_timestamp()-interval '1 minute' WHERE id=1
+                """).update();
+        assertThat(receipts.receive("operator", id, "expired", 2).status()).isEqualTo(200);
+        assertThat(data.status(1)).isEqualTo("EXPIRED");
+        assertThat(data.reservationStatus(1)).isEqualTo("EXPIRED");
+        assertThat(data.reservationStatus(2)).isEqualTo("HELD");
+        assertThat(number("SELECT reserved_quantity FROM inventory")).isEqualTo(2);
+        assertThat(number("SELECT count(*) FROM reallocation_jobs")).isZero();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"INSERT,reallocation_jobs", "UPDATE,incoming_stocks"})
+    void shortfallAndJobAreAtomicEvenWhenFailureFollowsEnqueue(String event, String table) {
         long id = inbound(8, 12);
         var before = allRows();
-        reject(id, "short", 19, "INSUFFICIENT_RECEIPT");
-        assertThat(allRows()).isEqualTo(before);
-        assertThat(receipts.receive("operator", id, "short", 20).status()).isEqualTo(200);
+        jdbc.sql("""
+                CREATE FUNCTION fail_receipt() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    RAISE EXCEPTION 'short receipt failure on %', TG_TABLE_NAME;
+                END $$
+                """).update();
+        try {
+            jdbc.sql("CREATE TRIGGER reject_receipt AFTER " + event + " ON " + table
+                    + " FOR EACH ROW EXECUTE FUNCTION fail_receipt()").update();
+            assertThatThrownBy(() -> receipts.receive("operator", id, "atomic", 0))
+                    .rootCause().hasMessageContaining("short receipt failure on " + table);
+            assertThat(allRows()).isEqualTo(before);
+        } finally {
+            removeFault();
+        }
+        var response = receipts.receive("operator", id, "atomic", 0);
+        assertThat(response.status()).isEqualTo(200);
+        assertThat(number("SELECT count(*) FROM reallocation_jobs")).isEqualTo(2);
+        assertThat(number("SELECT sum(quantity) FROM reservations WHERE status='SHORTFALL'")).isEqualTo(20);
+        assertThat(number("SELECT physical_quantity FROM inventory")).isZero();
+        assertThat(number("SELECT reserved_quantity FROM inventory")).isZero();
+        assertThat(number("SELECT count(*) FROM shipments WHERE status='CANCELLED'")).isOne();
+        assertThat(data.allocated(data.warehouse)).isEqualTo(4);
+    }
+
+    private int number(String sql) {
+        return jdbc.sql(sql).query(Integer.class).single();
     }
 
     @ParameterizedTest
@@ -242,7 +358,7 @@ class ReceiptIntegrationTests {
                     INSERT INTO shipments(order_id,warehouse_id,scheduled_shipping_date,status)
                     VALUES (?,?,CURRENT_DATE,'READY') RETURNING id
                     """).params(order, data.warehouse).query(Long.class).single();
-            jdbc.sql("UPDATE warehouse_capacities SET allocated_capacity=? WHERE warehouse_id=?")
+            jdbc.sql("UPDATE warehouse_capacities SET allocated_capacity=allocated_capacity+? WHERE warehouse_id=?")
                     .params(quantity, data.warehouse).update();
         }
         jdbc.sql("""
@@ -275,7 +391,7 @@ class ReceiptIntegrationTests {
 
     private List<String> allRows() {
         return snapshot("orders", "order_items", "inventory", "incoming_stocks", "reservations",
-                "warehouse_capacities", "shipments", "idempotency_keys");
+                "warehouse_capacities", "shipments", "idempotency_keys", "reallocation_jobs");
     }
 
     private List<String> snapshot(String... tables) {
@@ -318,6 +434,15 @@ class ReceiptIntegrationTests {
             var replay = post(client, id, operator, token, "http", quantity);
             assertThat(replay.statusCode()).isEqualTo(200);
             assertThat(replay.body()).isEqualTo(response.body());
+
+            long shortage = inbound(2, 0);
+            var shortResponse = post(client, shortage, operator, token, "short-http", quantity);
+            assertThat(shortResponse.statusCode()).isEqualTo(200);
+            assertThat(json.readTree(shortResponse.body()).path("transferredQuantity").asInt(-1)).isZero();
+            assertThat(post(client, shortage, operator, token, "short-http", quantity).body())
+                    .isEqualTo(shortResponse.body());
+            assertThat(number("SELECT count(*) FROM reallocation_jobs")).isOne();
+            assertThat(number("SELECT quantity FROM reservations WHERE status='SHORTFALL'")).isEqualTo(2);
         }
     }
 

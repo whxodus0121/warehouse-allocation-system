@@ -22,6 +22,14 @@ management:
         include: health
 
 warehouse:
+  reallocation:
+    enabled: true
+    fixed-delay-ms: 5000
+    batch-size: 50
+    base-delay-seconds: 10
+    max-delay-seconds: 300
+    resource-delay-seconds: 60
+    max-attempts: 6
   expiration:
     enabled: true
     fixed-delay-ms: 10000

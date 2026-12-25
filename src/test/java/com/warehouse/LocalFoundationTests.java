@@ -137,9 +137,9 @@ class LocalFoundationTests {
                 .query().listOfRows();
         var arrivals = jdbc.sql("SELECT id, expected_arrival_at FROM incoming_stocks ORDER BY id")
                 .query().listOfRows();
-        assertThat(flyway.info().applied()).hasSize(2);
+        assertThat(flyway.info().applied()).extracting(m -> m.getVersion().toString()).containsExactly("1", "1.1", "2");
         assertThat(flyway.migrate().migrationsExecuted).isZero();
-        assertThat(flyway.info().applied()).hasSize(2);
+        assertThat(flyway.info().applied()).hasSize(3);
         assertThat(count("customers")).isEqualTo(100);
         assertThat(count("customer_addresses")).isEqualTo(100);
         assertThat(jdbc.sql("SELECT id, physical_quantity FROM inventory ORDER BY id").query().listOfRows())
@@ -149,11 +149,26 @@ class LocalFoundationTests {
     }
 
     @Test
+    void upgradesExistingSeededSchemaWithoutReseeding() {
+        String schema = "existing_dev";
+        Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema)
+                .locations("classpath:db/migration", "classpath:db/local").target("1.1").load().migrate();
+        jdbc.sql("UPDATE existing_dev.inventory SET physical_quantity=200 WHERE id=1").update();
+        var upgrade = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema)
+                .locations("classpath:db/migration", "classpath:db/local").load();
+        assertThat(upgrade.migrate().migrationsExecuted).isOne();
+        assertThat(upgrade.migrate().migrationsExecuted).isZero();
+        assertThat(jdbc.sql("SELECT physical_quantity FROM existing_dev.inventory WHERE id=1")
+                .query(Integer.class).single()).isEqualTo(200);
+        assertThat(jdbc.sql("SELECT count(*) FROM existing_dev.reallocation_jobs").query(Integer.class).single()).isZero();
+    }
+
+    @Test
     void seedRefusesToOverwritePopulatedDatabase() {
         // A separate schema within this disposable Testcontainers database.
         String schema = "seed_guard";
         Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema)
-                .locations("classpath:db/migration").load().migrate();
+                .locations("classpath:db/migration").target("1").load().migrate();
         jdbc.sql("INSERT INTO seed_guard.customers (name, phone_number) VALUES ('Existing', 'TEST')").update();
 
         var localMigration = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema)

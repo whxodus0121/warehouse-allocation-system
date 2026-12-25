@@ -39,6 +39,11 @@ public class AllocationCandidateRepository {
     }
 
     public List<AllocationService.Candidate> find(String region, List<Long> productIds, LocalDate start, LocalDate end) {
+        return find(region, productIds, start, end, null);
+    }
+
+    public List<AllocationService.Candidate> find(String region, List<Long> productIds, LocalDate start, LocalDate end,
+            Long recoveringReservation) {
         return jdbc.sql("""
                 SELECT i.inventory_id, i.product_id, i.warehouse_id, i.available_quantity,
                        c.id AS capacity_id, c.capacity_date, c.capacity - c.allocated_capacity AS available_capacity,
@@ -46,7 +51,8 @@ public class AllocationCandidateRepository {
                        i.incoming_stock_id, i.expected_arrival_at
                 FROM (
                     SELECT id AS inventory_id, product_id, warehouse_id,
-                           physical_quantity - reserved_quantity AS available_quantity,
+                           CAST(GREATEST(0, physical_quantity - reserved_quantity
+                               - protected_quantity(warehouse_id, product_id, :recovering)) AS integer) AS available_quantity,
                            NULL::bigint AS incoming_stock_id, NULL::timestamptz AS expected_arrival_at
                     FROM inventory
                     UNION ALL
@@ -61,6 +67,7 @@ public class AllocationCandidateRepository {
                   AND c.capacity_date BETWEEN :start AND :end
                 """).param("region", region).param("products", productIds)
                 .param("start", start).param("end", end)
+                .param("recovering", recoveringReservation, java.sql.Types.BIGINT)
                 .param("until", end.plusDays(1).atStartOfDay(AllocationService.BUSINESS_ZONE).toOffsetDateTime())
                 .query(AllocationService.Candidate.class).list();
     }

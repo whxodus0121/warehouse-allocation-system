@@ -37,8 +37,12 @@ public class InventoryService {
     }
 
     public boolean reserve(StockSource source, int quantity) {
+        return reserve(source, quantity, null);
+    }
+
+    boolean reserve(StockSource source, int quantity, Long recoveringReservation) {
         return source.incoming() ? incoming.increaseReservedQuantity(source.incomingStockId(), quantity) == 1
-                : inventory.increaseReservedQuantity(source.inventoryId(), quantity) == 1;
+                : inventory.increaseReservedQuantity(source.inventoryId(), quantity, recoveringReservation) == 1;
     }
 
     public boolean release(StockSource source, int quantity) {
