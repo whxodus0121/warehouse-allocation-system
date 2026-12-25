@@ -1,5 +1,6 @@
 package com.warehouse.order;
 
+import com.warehouse.common.WriteSupport;
 import com.warehouse.idempotency.IdempotencyService.StoredResponse;
 import org.springframework.stereotype.Service;
 
@@ -13,7 +14,7 @@ public class PaymentService {
     }
 
     public StoredResponse pay(long customerId, long orderId, String key) {
-        String hash = OrderService.hash("POST\n/api/v1/orders/" + orderId + "/payments");
-        return OrderService.retry(() -> transaction.pay(customerId, orderId, key, hash));
+        String hash = WriteSupport.hash("POST\n/api/v1/orders/" + orderId + "/payments");
+        return WriteSupport.retry(() -> transaction.pay(customerId, orderId, key, hash));
     }
 }

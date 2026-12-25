@@ -150,12 +150,13 @@ class PaymentIntegrationTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"incoming", "wrongProduct", "shortCounter", "excess", "unexpectedState"})
+    @ValueSource(strings = {"wrongIncomingProduct", "wrongProduct", "shortCounter", "excess", "unexpectedState"})
     void rejectsInconsistentHoldsWithoutSideEffects(String defect) {
         long order = order(2);
         long item = data.item(order, data.product, 2);
-        if ("incoming".equals(defect)) {
+        if ("wrongIncomingProduct".equals(defect)) {
             data.incomingHeld(item, 2);
+            jdbc.sql("UPDATE incoming_stocks SET product_id=?").param(data.product()).update();
         } else {
             long product = "wrongProduct".equals(defect) ? data.product() : data.product;
             long stock = data.stock(data.warehouse, product, 5, "shortCounter".equals(defect) ? 1 : 3);

@@ -5,6 +5,7 @@ import java.math.BigInteger;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalTime;
+import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -16,6 +17,7 @@ import java.util.Map;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
 
+import com.warehouse.inventory.StockSource;
 import org.springframework.stereotype.Service;
 
 @Service
@@ -24,10 +26,29 @@ public class AllocationService {
     public static final ZoneId BUSINESS_ZONE = ZoneId.of("Asia/Seoul");
 
     public record Demand(long productId, int quantity) {}
-    public record Candidate(long inventoryId, long productId, long warehouseId, int availableQuantity,
+    public record Candidate(Long inventoryId, long productId, long warehouseId, int availableQuantity,
             long capacityId, LocalDate capacityDate, int availableCapacity, boolean primaryRegion,
-            BigDecimal distanceKm, int estimatedMinutes) {}
-    public record Allocation(long inventoryId, long productId, int quantity) {}
+            BigDecimal distanceKm, int estimatedMinutes, Long incomingStockId, OffsetDateTime expectedArrivalAt) {
+
+        public Candidate(long inventoryId, long productId, long warehouseId, int availableQuantity,
+                long capacityId, LocalDate capacityDate, int availableCapacity, boolean primaryRegion,
+                BigDecimal distanceKm, int estimatedMinutes) {
+            this(inventoryId, productId, warehouseId, availableQuantity, capacityId, capacityDate,
+                    availableCapacity, primaryRegion, distanceKm, estimatedMinutes, null, null);
+        }
+
+        public StockSource source() {
+            return new StockSource(inventoryId, incomingStockId);
+        }
+    }
+
+    public record Allocation(StockSource source, long productId, int quantity) {
+        public Allocation(long inventoryId, long productId, int quantity) {
+            this(new StockSource(inventoryId, null), productId, quantity);
+        }
+
+        public Long inventoryId() { return source.inventoryId(); }
+    }
     public record Plan(Instant deadline, List<Allocation> allocations, int expectedShipments, BigDecimal distanceKm) {}
 
     private record Priority(long productId, int quantity, int centers, long availableStock) {}
@@ -59,7 +80,7 @@ public class AllocationService {
         var eligible = candidates.stream().filter(candidate -> canShip(candidate, now, deadline))
                 .sorted(Comparator.comparing(Candidate::capacityDate)
                         .thenComparing(Candidate::distanceKm).thenComparingInt(Candidate::estimatedMinutes)
-                        .thenComparingLong(Candidate::warehouseId).thenComparingLong(Candidate::inventoryId))
+                        .thenComparingLong(Candidate::warehouseId).thenComparing(sourceOrder()))
                 .toList();
         var primary = eligible.stream().filter(Candidate::primaryRegion).toList();
         Plan bestPrimary = bestAcrossDates(demands, primary, deadline);
@@ -112,14 +133,14 @@ public class AllocationService {
     }
 
     private Plan greedy(List<Demand> demands, List<Candidate> eligible, Instant deadline) {
-        Map<Long, Integer> stock = new HashMap<>();
+        Map<StockSource, Integer> stock = new HashMap<>();
         Map<Long, Integer> capacity = new HashMap<>();
         Map<Long, Integer> remaining = new TreeMap<>();
-        Map<Long, Allocation> allocated = new TreeMap<>();
+        Map<StockSource, Allocation> allocated = new TreeMap<>();
         Map<Long, BigDecimal> shipments = new HashMap<>();
         demands.forEach(demand -> remaining.put(demand.productId(), demand.quantity()));
         eligible.forEach(candidate -> {
-            stock.put(candidate.inventoryId(), candidate.availableQuantity());
+            stock.put(candidate.source(), candidate.availableQuantity());
             capacity.put(candidate.capacityId(), candidate.availableCapacity());
         });
 
@@ -151,15 +172,15 @@ public class AllocationService {
                 for (Candidate candidate : byProduct.get(productId)) {
                     if (remaining.get(productId) == 0) break;
                     int quantity = Math.min(remaining.get(productId),
-                            Math.min(stock.get(candidate.inventoryId()), capacity.get(candidate.capacityId())));
+                            Math.min(stock.get(candidate.source()), capacity.get(candidate.capacityId())));
                     if (quantity <= 0) continue;
-                    stock.compute(candidate.inventoryId(), (id, value) -> value - quantity);
+                    stock.compute(candidate.source(), (id, value) -> value - quantity);
                     capacity.compute(candidate.capacityId(), (id, value) -> value - quantity);
                     remaining.compute(productId, (id, value) -> value - quantity);
                     shipments.put(candidate.capacityId(), candidate.distanceKm());
-                    allocated.merge(candidate.inventoryId(),
-                            new Allocation(candidate.inventoryId(), candidate.productId(), quantity),
-                            (left, right) -> new Allocation(left.inventoryId(), left.productId(), left.quantity() + right.quantity()));
+                    allocated.merge(candidate.source(),
+                            new Allocation(candidate.source(), candidate.productId(), quantity),
+                            (left, right) -> new Allocation(left.source(), left.productId(), left.quantity() + right.quantity()));
                 }
             }
         }
@@ -168,15 +189,15 @@ public class AllocationService {
     }
 
     private Priority priority(long productId, int quantity, List<Candidate> candidates,
-            Map<Long, Integer> stock, Map<Long, Integer> capacity) {
+            Map<StockSource, Integer> stock, Map<Long, Integer> capacity) {
         var warehouses = new HashSet<Long>();
-        var inventories = new HashSet<Long>();
+        var inventories = new HashSet<StockSource>();
         long availableStock = 0;
         for (Candidate candidate : candidates) {
-            int available = stock.get(candidate.inventoryId());
+            int available = stock.get(candidate.source());
             if (available <= 0 || capacity.get(candidate.capacityId()) <= 0) continue;
             warehouses.add(candidate.warehouseId());
-            if (inventories.add(candidate.inventoryId())) availableStock += available;
+            if (inventories.add(candidate.source())) availableStock += available;
         }
         return new Priority(productId, quantity, warehouses.size(), availableStock);
     }
@@ -196,8 +217,21 @@ public class AllocationService {
         return meetsDeadline(candidate, now, deadline);
     }
 
+    static Comparator<Candidate> sourceOrder() {
+        return Comparator.comparing(Candidate::expectedArrivalAt, Comparator.nullsFirst(Comparator.naturalOrder()))
+                .thenComparing(Candidate::source);
+    }
+
     static boolean meetsDeadline(Candidate candidate, Instant now, Instant deadline) {
-        Instant ready = now.plus(30, ChronoUnit.MINUTES);
+        Instant ready;
+        if (candidate.incomingStockId() != null) {
+            var arrival = candidate.expectedArrivalAt();
+            if (arrival == null || !arrival.toInstant().isAfter(now)) return false;
+            // Inspection, picking/packing and the incoming-only buffer, once each.
+            ready = arrival.toInstant().plus(90, ChronoUnit.MINUTES);
+        } else {
+            ready = now.plus(30, ChronoUnit.MINUTES);
+        }
         Instant opening = candidate.capacityDate().atTime(LocalTime.of(9, 0)).atZone(BUSINESS_ZONE).toInstant();
         Instant closing = candidate.capacityDate().atTime(LocalTime.of(18, 0)).atZone(BUSINESS_ZONE).toInstant();
         Instant dispatch = ready.isAfter(opening) ? ready : opening;

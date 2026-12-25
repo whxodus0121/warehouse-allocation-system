@@ -1,19 +1,13 @@
 package com.warehouse.order;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
-import java.sql.SQLException;
 import java.util.Comparator;
 import java.util.HashSet;
-import java.util.HexFormat;
 import java.util.List;
-import java.util.concurrent.ThreadLocalRandom;
-import java.util.function.Supplier;
 
 import com.warehouse.allocation.AllocationCandidateRepository;
 import com.warehouse.allocation.AllocationService;
 import com.warehouse.common.ApiException;
+import com.warehouse.common.WriteSupport;
 import com.warehouse.customer.CustomerService;
 import com.warehouse.idempotency.IdempotencyService.StoredResponse;
 import org.springframework.stereotype.Service;
@@ -41,28 +35,10 @@ public class OrderService {
         var demands = items.stream().map(item -> new AllocationService.Demand(item.productId(), item.quantity())).toList();
         String hash = hash(request, items);
 
-        return retry(() -> {
+        return WriteSupport.retry(() -> {
             CandidateSelection selection = collectCandidates(customerId, request, demands);
             return transaction.create(customerId, key, hash, request, demands, selection);
         });
-    }
-
-    static StoredResponse retry(Supplier<StoredResponse> write) {
-        for (int attempt = 0; ; attempt++) {
-            try {
-                return write.get();
-            } catch (RuntimeException failure) {
-                if (!retryable(failure)) throw failure;
-                if (attempt == 2) throw ApiException.temporary();
-                // Retry only after the transactional proxy has rolled back the previous attempt.
-                try {
-                    Thread.sleep(ThreadLocalRandom.current().nextLong(10, 41));
-                } catch (InterruptedException interrupted) {
-                    Thread.currentThread().interrupt();
-                    throw ApiException.temporary();
-                }
-            }
-        }
     }
 
     private CandidateSelection collectCandidates(long customerId, CreateOrderRequest request,
@@ -78,24 +54,7 @@ public class OrderService {
         StringBuilder canonical = new StringBuilder("POST\n/api/v1/orders\n").append(request.addressId())
                 .append('\n').append(request.deliveryDeadline()).append('\n');
         items.forEach(item -> canonical.append(item.productId()).append(':').append(item.quantity()).append('\n'));
-        return hash(canonical.toString());
-    }
-
-    static String hash(String canonical) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
-                    .digest(canonical.getBytes(StandardCharsets.UTF_8)));
-        } catch (NoSuchAlgorithmException failure) {
-            throw new IllegalStateException("SHA-256 unavailable", failure);
-        }
-    }
-
-    private static boolean retryable(Throwable failure) {
-        if (failure instanceof ApiException api && "TEMPORARY_CONFLICT".equals(api.code())) return true;
-        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
-            if (cause instanceof SQLException sql && "40P01".equals(sql.getSQLState())) return true;
-        }
-        return false;
+        return WriteSupport.hash(canonical.toString());
     }
 
     record CandidateSelection(String region, List<Long> inventoryIds) {}

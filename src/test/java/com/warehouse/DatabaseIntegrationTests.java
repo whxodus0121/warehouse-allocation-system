@@ -3,6 +3,7 @@ package com.warehouse;
 import java.math.BigDecimal;
 import java.sql.SQLException;
 import java.time.Instant;
+import java.time.OffsetDateTime;
 import java.time.LocalDate;
 import java.util.List;
 
@@ -53,6 +54,7 @@ class DatabaseIntegrationTests {
     @Autowired IncomingStockRepository incomingStocks;
     @Autowired WarehouseCapacityRepository capacities;
 
+    private OffsetDateTime arrival;
     private long warehouseId;
     private long productId;
 
@@ -98,7 +100,7 @@ class DatabaseIntegrationTests {
         assertThat(incomingStocks.increaseReservedQuantity(incomingId, 3)).isOne();
         assertThat(incomingStocks.increaseReservedQuantity(incomingId, 3)).isZero();
         var incoming = incomingStocks.findById(incomingId).orElseThrow();
-        assertThat(incoming.expectedArrivalAt()).isEqualTo(CREATED);
+        assertThat(incoming.expectedArrivalAt()).isEqualTo(arrival.toInstant());
         assertThat(incoming.status()).isEqualTo(IncomingStock.Status.SCHEDULED);
         assertThat(incoming.reservedQuantity()).isEqualTo(3);
         assertThat(incoming.receivedAt()).isNull();
@@ -225,10 +227,11 @@ class DatabaseIntegrationTests {
     }
 
     private long insertIncoming() {
+        arrival = jdbc.sql("SELECT clock_timestamp() + interval '1 day'").query(OffsetDateTime.class).single();
         return jdbc.sql("""
                 INSERT INTO incoming_stocks (warehouse_id, product_id, expected_quantity, expected_arrival_at, status)
-                VALUES (?, ?, 5, TIMESTAMPTZ '2026-12-18 00:00:00+00', 'SCHEDULED') RETURNING id
-                """).params(warehouseId, productId).query(Long.class).single();
+                VALUES (?, ?, 5, ?, 'SCHEDULED') RETURNING id
+                """).params(warehouseId, productId, arrival).query(Long.class).single();
     }
 
     private static void assertSqlState(String expected, Runnable operation) {

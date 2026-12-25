@@ -171,12 +171,13 @@ class OrderExpirationIntegrationTests {
     }
 
     @Test
-    void unsupportedIncomingSourceFailsWithoutPartialRelease() {
+    void mismatchedIncomingProductFailsWithoutPartialRelease() {
         long stock = data.stock(data.warehouse, data.product, 20, 2);
         long order = data.order("PENDING", -30);
         long item = data.item(order, data.product, 4);
         long physical = data.held(item, stock, 2);
         long incoming = data.incomingHeld(item, 2);
+        jdbc.sql("UPDATE incoming_stocks SET product_id=?").param(data.product()).update();
         assertThrows(IllegalStateException.class, () -> expiration.expire(order));
         assertThat(data.status(order)).isEqualTo("PENDING");
         assertThat(data.reservationStatus(physical)).isEqualTo("HELD");

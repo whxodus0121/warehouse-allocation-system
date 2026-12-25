@@ -11,6 +11,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import com.warehouse.allocation.AllocationCandidateRepository;
 import com.warehouse.allocation.AllocationService;
@@ -21,6 +22,7 @@ import com.warehouse.common.ApiException;
 import com.warehouse.idempotency.IdempotencyService;
 import com.warehouse.idempotency.IdempotencyService.StoredResponse;
 import com.warehouse.inventory.InventoryService;
+import com.warehouse.inventory.StockSource;
 import com.warehouse.order.PaymentRepository.Item;
 import com.warehouse.reservation.PaymentReservationRepository;
 import com.warehouse.reservation.PaymentReservationRepository.Hold;
@@ -92,14 +94,22 @@ public class PaymentTransaction {
         var items = orders.lockItems(orderId);
         var products = items.stream().filter(i -> i.quantity() > 0).map(Item::productId).toList();
         if (products.isEmpty()) throw insufficient();
+        Instant deadline = order.deliveryDeadline().toInstant();
+        var incomingIds = new TreeSet<>(candidates.findIncomingIds(order.regionCode(), products,
+                deadline.atZone(AllocationService.BUSINESS_ZONE).toLocalDate()));
+        incomingIds.addAll(reservations.incomingIds(orderId));
+        Set<StockSource> locked = new HashSet<>();
+        inventory.lockIncoming(List.copyOf(incomingIds)).forEach(id -> locked.add(new StockSource(null, id)));
+        // Receipt can migrate an existing hold while we wait. Resolve physical IDs only after that wait.
         var ids = new TreeSet<>(candidates.findInventoryIds(order.regionCode(), products));
         ids.addAll(reservations.inventoryIds(orderId));
-        var locked = new HashSet<>(inventory.lockCandidates(List.copyOf(ids)));
-        Instant deadline = order.deliveryDeadline().toInstant();
+        inventory.lockCandidates(List.copyOf(ids)).forEach(id -> locked.add(new StockSource(id, null)));
         var routes = lockRoutes(order.regionCode(), products, now, deadline, locked);
         var holds = reservations.lockActive(orderId);
         validate(items, holds, locked);
         var parts = planner.plan(holds, routes, now, deadline);
+        inventory.verifyIncoming(Stream.concat(holds.stream().map(Hold::source),
+                parts.stream().map(part -> part.route().source())));
         var groups = parts.stream().collect(Collectors.groupingBy(p -> p.route().capacityId(),
                 TreeMap::new, Collectors.toList()));
         for (var group : groups.entrySet()) {
@@ -134,7 +144,7 @@ public class PaymentTransaction {
     }
 
     private List<Candidate> lockRoutes(String region, List<Long> products, Instant now, Instant deadline,
-            Set<Long> locked) {
+            Set<StockSource> locked) {
         var start = now.atZone(AllocationService.BUSINESS_ZONE).toLocalDate();
         var end = deadline.atZone(AllocationService.BUSINESS_ZONE).toLocalDate();
         var ids = candidates.find(region, products, start, end).stream()
@@ -142,20 +152,20 @@ public class PaymentTransaction {
         var capacityIds = new HashSet<>(capacities.lockByIds(ids));
         // A concurrent payment may have consumed capacity while we waited.
         var fresh = candidates.find(region, products, start, end);
-        if (fresh.stream().anyMatch(c -> !locked.contains(c.inventoryId()) || !capacityIds.contains(c.capacityId()))) {
+        if (fresh.stream().anyMatch(c -> !locked.contains(c.source()) || !capacityIds.contains(c.capacityId()))) {
             throw ApiException.temporary();
         }
         return fresh;
     }
 
-    private void validate(List<Item> items, List<Hold> holds, Set<Long> locked) {
+    private void validate(List<Item> items, List<Hold> holds, Set<StockSource> locked) {
         Map<Long, Long> byItem = new HashMap<>();
-        Map<Long, Long> byStock = new HashMap<>();
+        Map<StockSource, Long> byStock = new HashMap<>();
         for (var hold : holds) {
             if (!hold.valid()) throw insufficient();
-            if (!locked.contains(hold.inventoryId())) throw ApiException.temporary();
+            if (!locked.contains(hold.source())) throw ApiException.temporary();
             byItem.merge(hold.orderItemId(), (long) hold.quantity(), Long::sum);
-            if (byStock.merge(hold.inventoryId(), (long) hold.quantity(), Long::sum) > hold.reservedQuantity()) {
+            if (byStock.merge(hold.source(), (long) hold.quantity(), Long::sum) > hold.reservedQuantity()) {
                 throw insufficient();
             }
         }
@@ -166,17 +176,17 @@ public class PaymentTransaction {
 
     private ApiException insufficient() {
         return new ApiException(HttpStatus.CONFLICT, "INSUFFICIENT_RESERVATION",
-                "주문 수량 전체에 유효한 실물 예약이 필요합니다.");
+                "주문 수량 전체에 유효한 예약이 필요합니다.");
     }
 
     private void transferStock(List<Part> parts) {
         for (var part : parts) {
-            if (part.moved() && !inventory.reserve(part.route().inventoryId(), part.quantity())) {
+            if (part.moved() && !inventory.reserve(part.route().source(), part.quantity())) {
                 throw PaymentPlanner.unavailable();
             }
         }
         for (var part : parts) {
-            if (part.moved() && !inventory.release(part.hold().inventoryId(), part.quantity())) throw insufficient();
+            if (part.moved() && !inventory.release(part.hold().source(), part.quantity())) throw insufficient();
         }
     }
 
@@ -192,7 +202,7 @@ public class PaymentTransaction {
             reservations.transition(hold, group.size() > 1 ? Reservation.Status.SUPERSEDED
                     : Reservation.Status.REALLOCATED, null);
             for (var part : group) {
-                children.save(new Reservation(hold.orderItemId(), part.route().inventoryId(), null,
+                children.save(new Reservation(hold.orderItemId(), part.route().inventoryId(), part.route().incomingStockId(),
                         shipmentIds.get(part.route().capacityId()), part.quantity(), Reservation.Status.CONFIRMED,
                         now, hold.priorityAt().toInstant()));
             }

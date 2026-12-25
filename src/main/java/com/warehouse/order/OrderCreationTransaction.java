@@ -83,7 +83,15 @@ public class OrderCreationTransaction {
 
         var shipping = new ShippingAddress(address.recipientName(), address.phoneNumber(), address.address(),
                 address.detailAddress(), address.postalCode(), address.regionCode());
-        // Only existing inventory rows are locked; the order and items are new rows in this transaction.
+        var through = created.atZone(AllocationService.BUSINESS_ZONE).toLocalDate().plusDays(1);
+        if (request.deliveryDeadline() != null) {
+            if (!allocation.defaultDeadlines(created).contains(request.deliveryDeadline())) {
+                throw ApiException.invalid("배송 기한은 미래의 당일 또는 익일 20시여야 합니다.");
+            }
+            through = request.deliveryDeadline().atZone(AllocationService.BUSINESS_ZONE).toLocalDate();
+        }
+        var incoming = new HashSet<>(inventory.lockIncoming(
+                candidates.findIncomingIds(address.regionCode(), productIds, through)));
         var locked = new HashSet<>(inventory.lockCandidates(selection.inventoryIds()));
         Instant currentTime = clock.instant();
         if (!currentTime.isBefore(expiresAt)) throw ApiException.temporary();
@@ -92,19 +100,22 @@ public class OrderCreationTransaction {
             throw ApiException.invalid("배송 기한은 미래의 당일 또는 익일 20시여야 합니다.");
         }
         var day = currentTime.atZone(AllocationService.BUSINESS_ZONE).toLocalDate();
-        var fresh = candidates.find(address.regionCode(), productIds, day, day.plusDays(1));
-        if (fresh.stream().anyMatch(candidate -> !locked.contains(candidate.inventoryId()))) {
+        if (request.deliveryDeadline() == null) through = day.plusDays(1);
+        var fresh = candidates.find(address.regionCode(), productIds, day, through);
+        if (fresh.stream().anyMatch(candidate -> candidate.incomingStockId() == null
+                ? !locked.contains(candidate.inventoryId()) : !incoming.contains(candidate.incomingStockId()))) {
             throw ApiException.temporary();
         }
         var plan = allocation.choose(demands, fresh, currentTime, request.deliveryDeadline());
         if (!clock.instant().isBefore(expiresAt)) throw ApiException.temporary();
 
+        inventory.verifyIncoming(plan.allocations().stream().map(AllocationService.Allocation::source));
         Order order = orders.saveAndFlush(new Order(customerId, Order.Status.PENDING, created,
                 expiresAt, plan.deadline(), total, shipping, items));
         Map<Long, OrderItem> byProduct = order.getItems().stream().collect(Collectors.toMap(OrderItem::getProductId, item -> item));
         Map<Long, Integer> reserved = new HashMap<>();
         for (var entry : plan.allocations()) {
-            if (reservations.hold(byProduct.get(entry.productId()).getId(), entry.inventoryId(), entry.quantity())) {
+            if (reservations.hold(byProduct.get(entry.productId()).getId(), entry.source(), entry.quantity())) {
                 reserved.merge(entry.productId(), entry.quantity(), Integer::sum);
             }
         }
