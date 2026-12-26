@@ -120,6 +120,14 @@ stateDiagram-v2
 
 - PENDING: 부분 확보와 전체 확보를 같은 상태로 관리한다. 유효 주문량 전부가 확보되고 만료되지 않았을 때만 결제 확정이 가능하다. 부족량이 남으면 결제 차단 또는 고객이 부족분 부분 취소 후 명시적으로 확정한다. 동의 없이 수량·기한 변경 금지.
 - CONFIRMED: 모의 결제 및 출고 용량 확보 완료, 아직 미출고. 입고 부족이 발생해도 결제 상태는 유지하고 부족량을 노출한다. SHIPPING: 일부라도 반출된 주문. 부족량이 남아도 상태를 되돌리지 않는다.
+
+[V3](../../src/main/resources/db/migration/V3__protect_shipping_shortfalls.sql)는 protected_quantity에서 SHIPPING도 결제된 주문으로 취급한다. 재할당과 부족 입고도 같은 기준을 쓴다. 이미 출고한 수량은 용량 사용분으로 남겨 다른 예약을 취소하거나 부족 처리할 때 반환하지 않는다.
+
+취소는 미확보분, SHORTFALL, 미출고 확보분 순으로 처리한다. 부족분에는 반환할 재고가 없다. 부분 취소 시 원예약을 SUPERSEDED로 남기고 취소분과 잔량을 분리한다. 부족분의 기존 작업은 취소하고 잔량에는 priority_at과 작업 재시도 정보를 이월한다. 행 수가 늘지만 중복 반환 없이 이력을 보존한다.
+
+출고 용량은 센터·날짜별로 확보한다. `shipped_at`에 저장하는 시각의 서울 날짜와 `scheduled_shipping_date`가 같아야 한다. 이 조건은 출고 거래에서 검사하며 배송 완료일에는 적용하지 않는다.
+
+출고 시 실물과 예약을 함께 차감해 가용량을 유지한다. 배송 완료 시 예약은 SHIPPED로 두고 배송만 DELIVERED로 바꾼다. 전량 취소를 먼저 판정하고 각 상품의 최초 수량에서 취소량을 뺀 값이 완료 배송의 출고 수량 합과 모두 일치해야 주문을 DELIVERED로 바꾼다. 10개 중 6개 완료 후 4개 부족이면 SHIPPING이고 그 4개를 취소하면 DELIVERED다.
 - DELIVERED: 모든 비취소 주문 수량이 실제 배송 완료(해당 예약의 Shipment=DELIVERED)이고 유효 수량 > 0. 단순히 생성된 Shipment가 전부 완료되었다는 조건만 사용하지 않는다. 동일 주문의 동시 배송 완료와 취소는 주문 잠금 규칙으로 직렬화한다.
 - CANCELLED: 전량 취소가 실제 확정되었고 진행 중 회수가 없다. 일부 취소는 상태를 추가하지 않고 수량으로 표현한다. EXPIRED: 미결제 임시 주문에만 적용한다. 결제된 주문은 만료되지 않는다.
 - 실물 및 예정 재고의 임시 예약 만료는 PENDING 주문 잠금 후 별도 DB 시각을 판정하고 HELD → EXPIRED 조건부 전이의 실제 수량만 reserved_quantity에서 차감한다. 확정·취소·종료 주문과 미도래 주문은 변경하지 않는다. 잘못된 상품·출처 또는 수량 불일치는 해당 주문 전체를 롤백한다. 실물 수량, 출고 용량, 멱등 응답과 과거 예약 기록은 보존한다.
@@ -182,7 +190,7 @@ RECEIVED/CANCELLED는 종료 상태다. 검수량 q가 활성 예약량 h보다 
 | READY → SHIPPED | 연결된 유효 확정 예약 전체가 실물 재고, 출고일 용량 확보, 원자적 차감 |
 | READY → CANCELLED | 출고 전 취소 또는 대체, 미사용 용량 반환 |
 | SHIPPED → DELIVERED | 배송 완료 확인 |
-| SHIPPED → INTERCEPT_REQUESTED | 운송 중단 요청(재고 증가 금지) |
+| SHIPPED → INTERCEPT_REQUESTED | 후속 설계 · 운송 중단 요청(재고 증가 금지) |
 | INTERCEPT_REQUESTED → SHIPPED | 중단 실패, 배송 계속 |
 | INTERCEPT_REQUESTED → DELIVERED | 중단 중 배송 완료가 확인됨 |
 | INTERCEPT_REQUESTED → RECOVERED | 실제 회수·검수 완료, 판매 가능 수량만 실물 증가, 취소량 확정 |

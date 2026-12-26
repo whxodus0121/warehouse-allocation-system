@@ -26,7 +26,7 @@ class SchemaIntegrationTests {
     void migratesEmptyPostgresOnceAndPreservesAllCoreTables(@Autowired Flyway flyway) {
         assertThat(jdbc.sql("SHOW server_version_num").query(Integer.class).single()).isEqualTo(180007);
         assertThat(jdbc.sql("SELECT current_database()").query(String.class).single()).isEqualTo("warehouse_test");
-        assertThat(flyway.info().applied()).extracting(m -> m.getVersion().toString()).containsExactly("1", "2");
+        assertThat(flyway.info().applied()).extracting(m -> m.getVersion().toString()).containsExactly("1", "2", "3");
         var tables = coreTables();
         assertThat(tables).containsExactlyInAnyOrder(
                 "customers", "customer_addresses", "products", "warehouses", "warehouse_capacities",
@@ -34,7 +34,7 @@ class SchemaIntegrationTests {
                 "idempotency_keys", "warehouse_delivery_regions", "reallocation_jobs");
 
         assertThat(flyway.migrate().migrationsExecuted).isZero();
-        assertThat(flyway.info().applied()).hasSize(2);
+        assertThat(flyway.info().applied()).hasSize(3);
         assertThat(coreTables()).isEqualTo(tables);
     }
 

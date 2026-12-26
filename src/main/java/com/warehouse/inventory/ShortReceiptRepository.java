@@ -101,7 +101,7 @@ class ShortReceiptRepository {
                     SELECT COALESCE(sum(r.quantity),0)
                     FROM shipments s JOIN reservations r ON r.shipment_id=s.id
                     WHERE s.warehouse_id=c.warehouse_id AND s.scheduled_shipping_date=c.capacity_date
-                      AND s.status='READY' AND r.status='CONFIRMED'
+                      AND r.status IN ('CONFIRMED','SHIPPED')
                 )
                 """).params(quantity, capacityId, quantity).update();
         if (count != 1) throw invalid();

@@ -23,13 +23,13 @@
 | GET /orders/{orderId} | 현재 상태·수량·배송 현황 | 200 | 없음 |
 | GET /orders | 본인 주문 목록, 페이지네이션 | 200 | 없음 |
 | POST /orders/{orderId}/payments | 모의 결제, 용량 확보, 주문 확정 | 200 + 확정 결과 | 필수 |
-| POST /orders/{orderId}/cancellations | 전량/부분 취소 요청 | 200 또는 운송 중단 접수 202 | 필수 |
+| POST /orders/{orderId}/cancellations | 전량/부분 취소 요청 | 200, 출고분 포함 시 409 | 필수 |
 | POST /incoming-stocks/{id}/receive | 정상 입고 또는 부족 배분과 복구 작업 등록 | 200 | 필수 |
 | POST /incoming-stocks/{id}/delay | 일정 변경·납기 재평가 | 200 | 필수 |
 | POST /shipments/{id}/dispatch | 실물 반출 및 재고 차감 | 200 | 필수 |
 | POST /shipments/{id}/deliver | 배송 완료 및 주문 상태 갱신 | 200 | 필수 |
 
-조회 API·응답 코드의 세부 형식은 설계 보완안이다. 입고·출고 요청은 물류 운영자만 허용한다. 로컬 프로필의 Spring Security HTTP Basic으로 CUSTOMER·OPERATOR 역할과 인증 주체의 고객 ID를 제공하며, 변경 요청의 CSRF 보호를 유지한다. 주문 생성 시 배송지, 결제 시 주문의 소유권을 검증한다. 나머지 업무 API의 소유권 검증은 구현 단계에서 추가한다. [로컬 기반 구현](allocation-recovery-test-plan.md#현재-로컬-기반-구현)을 참조한다. 초기 마스터 데이터 등록 API, 재탐색 및 고객의 납기 변경 동의, 운송 중단 결과·회수 API는 3-8/3-9에서 확정한다. 202는 회수 완료나 환불 확정을 의미하지 않는다. 결제·취소는 별도 영속 리소스를 생성한다고 가정하지 않는다. 결제 원장 및 실제 PG 승인 ID는 후속 범위다.
+조회 API·응답 코드의 세부 형식은 설계 보완안이다. 입고·출고·배송 완료 요청은 물류 운영자만 허용한다. 로컬 프로필의 Spring Security HTTP Basic으로 CUSTOMER·OPERATOR 역할과 인증 주체의 고객 ID를 제공하며, 변경 요청의 CSRF 보호를 유지한다. 주문 생성 시 배송지, 결제·취소 시 주문의 소유권을 검증한다. 나머지 업무 API의 소유권 검증은 구현 단계에서 추가한다. [로컬 기반 구현](allocation-recovery-test-plan.md#현재-로컬-기반-구현)을 참조한다. 초기 마스터 데이터 등록 API, 재탐색 및 고객의 납기 변경 동의, 운송 중단 결과·회수 API는 3-8/3-9에서 확정한다. 후속 운송 중단 설계의 202는 회수 완료나 환불 확정을 의미하지 않는다. 결제·취소는 별도 영속 리소스를 생성한다고 가정하지 않는다. 결제 원장 및 실제 PG 승인 ID는 후속 범위다.
 
 ### 2.1 주문 생성 예시
 
@@ -92,7 +92,11 @@ Idempotency-Key: cancel-123
 {"items": [{"orderItemId": 501, "quantity": 3}]}
 ```
 
-부분 취소 수량은 양수이고 잔여 취소 가능량 이내여야 한다. 전량 취소는 모든 유효 수량을 명시한다. 출고 이후 취소는 기존 BD-09를 유지하며 운송 중단 가능 시 접수만 하고 실제 회수·검수 전에는 재고 증가 및 취소 확정을 하지 않는다. 부분 회수·환불 상세는 3-9에서 정의한다.
+전량 취소도 남은 상품별 수량을 모두 명시한다. 중복 품목·양수가 아닌 수량은 400, 타인 주문은 404, 초과 수량 또는 출고분을 포함한 요청은 409로 전체 거부한다. 취소 금액은 주문 당시 단가로 계산한다. 응답은 `orderId`, `status`, `cancelledAmount`, `refundAmount`를 포함한다. 결제 전 환불액은 0이고 결제 후에는 모의 환불만 계산한다. 운송 중단과 검수 후 반환은 후속 설계다.
+
+출고와 배송 완료는 본문 없이 호출한다. 성공 시 `shipmentId`, `orderId`, 배송 `status`, `orderStatus`를 반환한다. 세 요청 모두 CSRF 토큰과 Idempotency-Key가 필요하다. 주체와 작업별로 키를 구분하며 동일 요청은 저장된 응답을 반환하고 같은 키의 다른 요청은 409로 거부한다. 출고는 READY 배송의 확정 예약과 예정일 용량을 확인하고 입고 전 물량이 섞여 있으면 전체를 거부한다.
+
+출고는 모든 대상 행을 잠근 뒤 PostgreSQL `clock_timestamp()`를 한 번 읽는다. Asia/Seoul 날짜가 `scheduled_shipping_date`보다 이르거나 늦으면 409(`DISPATCH_DATE_MISMATCH`)로 거부하고 새 멱등 키를 포함한 거래 전체를 롤백한다. 성공한 동일 키의 응답 재사용과 배송 완료에는 날짜 제한이 없다. 일정 변경과 다른 날짜의 용량 재확보는 후속 과제다.
 
 ```http
 POST /api/v1/incoming-stocks/201/receive

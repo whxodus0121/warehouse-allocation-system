@@ -96,7 +96,8 @@ class ReceiptTransaction {
             } else {
                 if (row.shipmentId() == null) throw ShortReceiptRepository.invalid();
                 var shipment = shipments.get(row.shipmentId());
-                if (!"CONFIRMED".equals(order.status()) || shipment == null || shipment.orderId() != order.id()
+                boolean paid = "CONFIRMED".equals(order.status()) || "SHIPPING".equals(order.status());
+                if (!paid || shipment == null || shipment.orderId() != order.id()
                         || shipment.capacityId() == null) throw ShortReceiptRepository.invalid();
                 if (!capacities.contains(shipment.capacityId())) throw ApiException.temporary();
             }

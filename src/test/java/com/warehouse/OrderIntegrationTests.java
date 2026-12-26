@@ -679,6 +679,66 @@ class OrderIntegrationTests {
                 .isZero();
     }
 
+    @Test
+    void ownerCanCancelAndOnlyOperatorCanDispatchAndDeliverWithCsrfAndIdempotency() throws Exception {
+        useDatabaseTimeForPayments();
+        long orderId = created(post(key(), request(product, 4), customer(), true)).path("orderId").asLong();
+        long itemId = jdbc.sql("SELECT id FROM order_items WHERE order_id=?").param(orderId).query(Long.class).single();
+        String path = "/api/v1/orders/" + orderId + "/cancellations";
+        String item = "{\"orderItemId\":" + itemId + ",\"quantity\":1}";
+        String body = "{\"items\":[" + item + "]}";
+        String operator = basic("operator", OPERATOR_PASSWORD);
+        String key = key();
+        assertError(command(path, body, key, null, true), 401, "UNAUTHENTICATED");
+        assertError(command(path, body, key, operator, true), 403, "FORBIDDEN");
+        assertError(command(path, body, key, customer(), false), 403, "FORBIDDEN");
+        assertError(command(path, body, key, basic("customer002", CUSTOMER_PASSWORD), true), 404, "RESOURCE_NOT_FOUND");
+        assertError(command(path, body, null, customer(), true), 400, "INVALID_REQUEST");
+        for (var invalid : List.of("{}", "{\"items\":[" + item + "," + item + "]}",
+                body.replace("\"quantity\":1", "\"quantity\":0"))) {
+            assertError(command(path, invalid, key, customer(), true), 400, "INVALID_REQUEST");
+        }
+        var cancelled = command(path, body, key, customer(), true);
+        assertThat(cancelled.statusCode()).as(cancelled.body()).isEqualTo(200);
+        assertThat(command(path, body, key, customer(), true).body()).isEqualTo(cancelled.body());
+        assertError(command(path, body.replace("\"quantity\":1", "\"quantity\":2"), key, customer(), true),
+                409, "IDEMPOTENCY_KEY_CONFLICT");
+        assertThat(pay(orderId, key, customer(), true).statusCode()).isEqualTo(200);
+        long shipment = jdbc.sql("SELECT id FROM shipments WHERE order_id=?").param(orderId).query(Long.class).single();
+        for (int offset : List.of(1, -1)) {
+            DispatchTestData.schedule(jdbc, warehouse, offset);
+            assertError(command("/api/v1/shipments/" + shipment + "/dispatch", null, key, operator, true),
+                    409, "DISPATCH_DATE_MISMATCH");
+        }
+        DispatchTestData.schedule(jdbc, warehouse, 0);
+        for (String action : List.of("dispatch", "deliver")) {
+            String endpoint = "/api/v1/shipments/" + shipment + "/" + action;
+            assertError(command(endpoint, null, key, null, true), 401, "UNAUTHENTICATED");
+            assertError(command(endpoint, null, key, customer(), true), 403, "FORBIDDEN");
+            assertError(command(endpoint, null, key, operator, false), 403, "FORBIDDEN");
+            assertError(command(endpoint, null, null, operator, true), 400, "INVALID_REQUEST");
+            assertError(command(endpoint, "{}", key, operator, true), 400, "INVALID_REQUEST");
+            var result = command(endpoint, null, key, operator, true);
+            assertThat(result.statusCode()).as(result.body()).isEqualTo(200);
+            assertThat(json.readTree(result.body()).path("orderStatus").asString())
+                    .isEqualTo(action.equals("dispatch") ? "SHIPPING" : "DELIVERED");
+            assertThat(command(endpoint, null, key, operator, true).body()).isEqualTo(result.body());
+            assertThat(command(endpoint, null, key(), operator, true).statusCode()).isEqualTo(409);
+        }
+        assertThat(physical(inventory)).isEqualTo(27);
+        assertThat(reserved(inventory)).isZero();
+    }
+
+    private HttpResponse<String> command(String path, String body, String key, String auth, boolean csrf) throws Exception {
+        var builder = HttpRequest.newBuilder(uri(path)).timeout(Duration.ofSeconds(15))
+                .header("Content-Type", "application/json")
+                .POST(body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
+        if (key != null) builder.header("Idempotency-Key", key);
+        if (auth != null) builder.header("Authorization", auth);
+        if (csrf) builder.header(csrfHeader, csrfToken);
+        return client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
+    }
+
     private void useDatabaseTimeForPayments() {
         var now = jdbc.sql("SELECT clock_timestamp()").query(java.time.OffsetDateTime.class).single().toInstant();
         clock.set(now);

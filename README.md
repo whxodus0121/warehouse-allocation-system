@@ -2,7 +2,7 @@
 
 여러 물류센터에 분산된 재고를 주문에 배정한다. 배송 기한과 기존 구매 우선권을 지키면서 출고 건수, 배송 거리, 재고 편중과 센터별 출고 부하를 줄이는 것이 목표다.
 
-**현재 상태 · 주문 생성·예약·만료·모의 결제·정상 및 부족 입고·부족분 재할당과 작업 복구 구현 완료**
+**현재 상태 · 주문·예약·만료·모의 결제·입고·재할당·미출고 취소·분할 출고·배송 완료 구현**
 
 핵심 13개 테이블과 재할당 작업 테이블, 저장소, 개발 데이터, HTTP Basic 인증 기반, 주문 생성과 실물·입고 예정 재고의 임시 예약을 구현했다. 부분 확보·전량 미확보, 멱등 응답 및 미결제 주문의 출처별 예약 반환을 지원한다. 모의 결제에서 출고 용량을 확보하고 필요한 수량만 재할당한 뒤 배송을 준비한다.
 
@@ -90,15 +90,23 @@ HTTP 200 응답 예시
 - 주문 행을 잠근 직후 DB 시각이 만료 시각보다 빨라야 한다. 스케줄러 지연으로 유효기간이 늘어나지 않는다. 기한 안에 판정했다면 커밋이 늦어져도 유효하다.
 - 유효 수량 전부가 실물 또는 입고 예정분의 HELD 예약으로 확보되어야 한다. 기존 센터의 가능한 배정부터 유지한다. 남은 수량은 여러 적격 센터에 나눌 수 있다. 기본 담당 센터를 우선하고 기존 출고 그룹과 합배송할 때의 비용까지 비교한다. 전량 확보가 불가능하면 부분 결제 없이 거래를 취소한다.
 - 센터·출고일별 용량을 상품 수량만큼 조건부 확보하고, 이동분만 재고 예약량을 조정한다. 모의 승인 후 같은 센터·날짜는 하나의 READY 배송으로 묶는다. 주문과 활성 예약을 CONFIRMED로 변경하고 응답까지 함께 커밋한다.
-- 만료·예약 부족·배송 불가·모의 거절은 409다. 실패한 거래의 변경과 새 멱등 키를 롤백한다. 기존 예약의 우선권과 원래 만료 시각은 유지한다. 실제 출고와 외부 PG 호출은 없다. 외부 승인에는 별도의 중복 방지와 보상 처리가 필요하다.
+- 만료·예약 부족·배송 불가·모의 거절은 409다. 실패한 거래의 변경과 새 멱등 키를 롤백한다. 기존 예약의 우선권과 원래 만료 시각은 유지한다. 결제 시 실물 차감과 외부 PG 호출은 없다. 외부 승인에는 별도의 중복 방지와 보상 처리가 필요하다.
 
 결제 단계에서는 주문 잠금을 획득한 뒤 서버가 결제 요청을 처리하는 기준 시각부터 피킹·포장 30분을 계산하고 출고 마감·도로 소요 시간·기존 배송 기한 및 용량을 재검증한다. 주문 계산에서는 결제 대기 10분을 일괄 가산하지 않는다. 예를 들어 17시 30분 주문을 17시 39분에 결제 처리하면 18시 9분 준비 완료이므로 18시 당일 출고 마감을 넘어 당일 출고 확정이 불가능하다.
 
 주문 호출은 OrderController → OrderService(검증·후보 ID 수집·해시·재시도) → OrderCreationTransaction(멱등 선점·소유권/상품 재검증·재고 잠금·최신 후보 조회) → AllocationService.choose() → 신규 주문 및 HELD 예약 저장 → 멱등 응답 저장 → 커밋 순서다. 기존 Key 응답은 쓰기 거래의 선점 단계에서 바로 재사용한다.
 
+### 취소와 배송 처리
+
+세 경로 모두 POST 요청에 기존 HTTP Basic 인증, CSRF 토큰과 `Idempotency-Key`가 필요하다. 성공 시 HTTP 200을 반환한다.
+
+- CUSTOMER는 본인 주문의 `/api/v1/orders/{orderId}/cancellations`에 `{"items":[{"orderItemId":501,"quantity":3}]}`처럼 상품별 취소량을 보낸다. 전량 취소는 남은 수량을 모두 명시한다. 미확보분과 SHORTFALL부터 줄이고 실제 확보분에만 예약량과 미사용 용량을 반환한다. 결제 후에는 주문 당시 단가로 모의 환불액을 계산한다. 출고분 포함 시 요청 전체를 409로 거부한다.
+- OPERATOR는 본문 없이 `/api/v1/shipments/{id}/dispatch`로 입고가 끝난 READY 배송을 반출한다. 서울 기준 예정 출고일 당일만 허용하며 이전·이후 요청은 HTTP 409(`DISPATCH_DATE_MISMATCH`)로 거부한다. 일정 변경과 다른 날짜의 용량 재확보는 지원하지 않는다. 실물 100개, 예약 30개에서 10개 출고 시 각각 90개와 20개가 되어 가용 70개는 유지된다. 이미 사용한 용량은 반환하지 않는다.
+- OPERATOR의 `/api/v1/shipments/{id}/deliver`는 본문 없이 SHIPPED 배송을 완료한다. 재고는 다시 차감하지 않는다. 배송이 없는 부족분도 주문에 남으므로 상품별 유효 수량과 배송 완료량이 일치해야 주문이 완료된다. 잔여분을 취소해도 다시 판정한다.
+
 ### 입고 예정 재고와 정상 입고
 
-실물은 실물 수량에서, 예정분은 입고 건별 예정 수량에서 각각 활성 예약량을 뺀다. 같은 센터·일정에서는 실물을 먼저 쓰고 부족분은 일찍 준비되는 입고 건부터 할당한다. 미래 시각이 있는 SCHEDULED와 DELAYED만 신규 할당 후보가 된다. 주문과 결제에서 검수·피킹·입고 여유 각 30분을 도착 예정 시각에 더하고, 출고 가능 시간과 운송 시간에 배송 여유 30분을 적용한다. READY 배송에 예정 예약이 연결돼도 실물 입고 전에는 출고할 수 없다. 실제 출고 API는 후속 범위다.
+실물은 실물 수량에서, 예정분은 입고 건별 예정 수량에서 각각 활성 예약량을 뺀다. 같은 센터·일정에서는 실물을 먼저 쓰고 부족분은 일찍 준비되는 입고 건부터 할당한다. 미래 시각이 있는 SCHEDULED와 DELAYED만 신규 할당 후보가 된다. 주문과 결제에서 검수·피킹·입고 여유 각 30분을 도착 예정 시각에 더하고, 출고 가능 시간과 운송 시간에 배송 여유 30분을 적용한다. READY 배송에 예정 예약이 연결돼도 실물 입고 전에는 출고할 수 없다.
 
 운영자는 `POST /api/v1/incoming-stocks/{id}/receive`로 검수한 실제 수량을 기록한다. **입고 건을 한 번만 완료하는 쓰기 요청**이다. 아래 예시의 ID와 수량은 검수할 개발 데이터에 맞춘다.
 
@@ -173,18 +181,18 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/v1/incoming-stocks/$incomingId
 
 ## 데이터 접근과 검증
 
-- [Flyway V1](src/main/resources/db/migration/V1__create_core_schema.sql)이 제약조건과 인덱스를 포함한 스키마를 생성한다. [V2](src/main/resources/db/migration/V2__reallocation_jobs.sql)는 reallocation_jobs와 보호량 조회 함수, 인덱스를 추가한다. 기존 V1과 개발용 V1.1은 유지한다. Hibernate는 `ddl-auto=validate`로 JPA 매핑과 실제 스키마의 불일치를 기동 시 검사한다.
+- [Flyway V1](src/main/resources/db/migration/V1__create_core_schema.sql)이 제약조건과 인덱스를 포함한 스키마를 생성한다. [V2](src/main/resources/db/migration/V2__reallocation_jobs.sql)는 reallocation_jobs와 보호량 조회 함수, 인덱스를 추가한다. [V3](src/main/resources/db/migration/V3__protect_shipping_shortfalls.sql)는 SHIPPING 주문의 부족분 보호를 유지한다. 기존 V1과 개발용 V1.1은 유지한다. Hibernate는 `ddl-auto=validate`로 JPA 매핑과 실제 스키마의 불일치를 기동 시 검사한다.
 - 신규 주문과 예약은 JPA로 관리한다. 주문 상품은 주문과 함께 저장한다. 만료 경로는 조건부 상태 전이·RETURNING 검증에 JDBC를 사용하며 같은 거래에서 JPA 관리 객체를 읽거나 수정하지 않는다. 실물·예정 재고와 출고 용량은 JDBC로만 읽고 변경해 JPA 캐시와 DB 값이 어긋날 위험을 줄인다.
 - JDBC 조건부 `UPDATE`는 잔여량 검사와 수량 증가를 한 문장으로 처리한다. 별도 조회 후 갱신하는 사이에 값이 바뀌는 문제를 줄이며, 변경 행 수가 0이면 확보되지 않은 것으로 판단할 수 있다.
 - Docker 엔진을 실행한 상태에서 `.\gradlew.bat clean build`로 검증한다. Testcontainers에서 PostgreSQL 18.7을 실행한다. 기본 프로필 테스트는 `warehouse_test`를, 로컬 프로필 테스트는 별도 컨테이너의 `warehouse_dev`를, 만료 테스트는 `warehouse_expiration_test`를 사용해 실제 개발 데이터와 분리한다. 테스트에는 Compose DB와 개발 비밀번호가 필요 없다.
 
 ### 검증 결과
 
-PostgreSQL 18.7 Testcontainers를 포함한 `clean build`에서 XML 21개 기준 **191건 통과, 실패·오류·건너뜀 각 0건**을 확인했다. 정상 입고 단계 157건 중 부족 입고 거절 사례를 새 정책 검증으로 교체하고 34건을 추가했다.
+PostgreSQL 18.7 Testcontainers를 포함한 `clean build`에서 XML 24개 기준 **221건 통과, 실패·오류·건너뜀 각 0건**을 확인했다. 기존 191건에 취소·출고·배송 완료 검증 30건을 추가했다.
 
 | 테스트 | 건수 | 확인한 내용 |
 | --- | ---: | --- |
-| [스키마와 트랜잭션](src/test/java/com/warehouse/SchemaIntegrationTests.java) | 2 | 기본 프로필에서 V1·V2 적용, 14개 테이블, 재실행 시 추가 적용 0건, JPA와 JDBC의 동시 롤백 |
+| [스키마와 트랜잭션](src/test/java/com/warehouse/SchemaIntegrationTests.java) | 2 | 기본 프로필에서 V1·V2·V3 적용, 14개 테이블, 재실행 시 추가 적용 0건, JPA와 JDBC의 동시 롤백 |
 | [예정 재고 할당](src/test/java/com/warehouse/IncomingAllocationTests.java) | 6 | 혼합 예약, 출처 변경, 기한 재검증, 결제·만료와 집계 불일치 |
 | [입고 시각](src/test/java/com/warehouse/IncomingScheduleTests.java) | 2 | 검수·준비·배송 마감 경계와 날짜별 중복 방지 |
 | [정상·부족 입고](src/test/java/com/warehouse/ReceiptIntegrationTests.java) | 24 | 실제 운영자 HTTP, 결제 우선 배분·예약 분리·용량 반환, 장애 복구 |
@@ -193,13 +201,16 @@ PostgreSQL 18.7 Testcontainers를 포함한 `clean build`에서 XML 21개 기준
 | [자동 재할당](src/test/java/com/warehouse/AutomaticReallocationTests.java) | 1 | 만료 스케줄러가 꺼진 상태에서 실제 주기 실행 |
 | [데이터 접근](src/test/java/com/warehouse/DatabaseIntegrationTests.java) | 14 | 주문 저장·재조회, 재고·용량 조건부 변경, 중복·수량·외래키·예약 출처 등 제약조건 |
 | [HTTP 상태 확인](src/test/java/com/warehouse/WarehouseApplicationTests.java) | 2 | 실제 서버 HTTP 200 및 UP, 로컬 프로필 외 인증 확인 경로 차단 |
-| [개발 기반](src/test/java/com/warehouse/LocalFoundationTests.java) | 9 | 초기 데이터·권역·날짜, 재마이그레이션, V1.1 → V2 업그레이드와 기존 데이터 보호, 계정 매핑·해시, 실제 HTTP 인증·역할·CSRF |
+| [개발 기반](src/test/java/com/warehouse/LocalFoundationTests.java) | 9 | 초기 데이터·권역·날짜, 재마이그레이션, V1.1 → V2 → V3 업그레이드와 기존 데이터 보호, 계정 매핑·해시, 실제 HTTP 인증·역할·CSRF |
 | [기본 할당 계산](src/test/java/com/warehouse/AllocationServiceTests.java) | 14 | 20km 동점, 권역 우선, 출고 마감, 날짜 간 재고 중복 방지, 상품 순위, 비용·기한 비교 |
 | [모의 결제 통합](src/test/java/com/warehouse/PaymentIntegrationTests.java) | 28 | 재할당, 분할, 용량, 멱등성, 실패 원복과 재시도 |
 | [결제 시각과 자동 만료](src/test/java/com/warehouse/PaymentTimingTests.java) | 4 | 실제 잠금 대기와 만료 선점 양방향 경쟁 |
 | [결제 경계](src/test/java/com/warehouse/order/PaymentBoundaryTests.java) | 1 | 고정 시각으로 만료 직전·동일·직후 비교 |
 | [출고 계획](src/test/java/com/warehouse/PaymentPlannerTests.java) | 7 | 준비 시간과 납기, 합배송과 분할 비용, 재고·용량 공유 |
-| [주문·결제 HTTP 및 주문 경쟁](src/test/java/com/warehouse/OrderIntegrationTests.java) | 22 | 주문·실물 예약, HTTP 권한 및 입력, 멱등 응답, 경쟁·롤백, 배송 옵션 비교, 실제 잠금 후 기한 선택과 만료 후 재전송 |
+| [주문·결제·취소·배송 HTTP 및 주문 경쟁](src/test/java/com/warehouse/OrderIntegrationTests.java) | 23 | 주문·실물 예약, HTTP 권한 및 입력, 멱등 응답, 경쟁·롤백, 배송 옵션 비교, 실제 잠금 후 기한 선택과 만료 후 재전송 |
+| [취소와 배송](src/test/java/com/warehouse/FulfillmentIntegrationTests.java) | 13 | 혼합 예약 취소, 분할 출고, 배송 완료 판정, SHIPPING 중 부족 입고와 복구 |
+| [취소와 배송 경합](src/test/java/com/warehouse/FulfillmentConcurrencyTests.java) | 15 | 출고일 불일치와 롤백, 잠금 대기 후 시각 확인, 익일 배송 완료, 중복 요청, 응답 저장 장애와 재시도 |
+| [출고일 경계](src/test/java/com/warehouse/shipment/DispatchDateTests.java) | 1 | 서울 자정 직전과 정각, 다음 날 출고 거부 |
 | [주문 재시도 정책](src/test/java/com/warehouse/order/OrderServiceTests.java) | 2 | 후보 ID 재조회, 원래 요청의 명시·생략 여부 유지, 거래 대역의 새 계획 비교 |
 | [만료 통합](src/test/java/com/warehouse/OrderExpirationIntegrationTests.java) | 12 | 실물 반환, 상태·수량 검증, 독립 거래 경쟁, 페이지·커서·롤백·재처리 |
 | [만료 경계](src/test/java/com/warehouse/order/OrderExpirationTransactionTests.java) | 1 | 판정 함수의 마감 직전·동일·직후 |
@@ -328,7 +339,7 @@ PostgreSQL 18.7 Testcontainers, Java 21.0.13.1, Gradle 8.14.9, Docker Desktop Li
 - 대규모 데이터에서 SHORTFALL 실시간 집계 비용을 측정하고, 동일한 부하로 보호량 비정규화 방식과 비교한다. 재할당 작업 큐의 초당 완료 건수와 등록부터 완료까지의 지연 시간도 별도로 측정한다.
 - 지연 일정 변경과 고객 동의, 복구 실패 및 납기 경과 건의 운영자 처리 흐름을 설계하고 검증한다.
 - 실제 외부 결제 연동 전 승인 결과 저장, 보상 처리 및 장애 복구 기준을 정한다.
-- 멱등 키 보존 기간 후 정리 작업, 취소 등 후속 업무의 동일 키 요청 및 상태 전이를 검증한다.
+- 멱등 키 보존 기간 후 정리 작업과 운송 중단 요청의 상태 전이를 검증한다.
 
 ## 핵심 정책 (설계 기준)
 
@@ -351,7 +362,7 @@ PostgreSQL 18.7 Testcontainers, Java 21.0.13.1, Gradle 8.14.9, Docker Desktop Li
 ## 구현 순서와 검증 계획
 
 1. 주문 생성, 실물·예정 예약, 정상 입고, 멱등 처리, 만료 해제와 중복 해제 방지를 구현했다. 모의 결제와 용량 확보, 제한적 재할당 및 READY 배송 생성까지 구현했다. 부족 입고 배분과 재할당 작업 복구를 추가했다.
-2. 취소, 실제 출고와 배송 완료를 연결한다. 할당의 배송 기한·20km 경계, 결제 롤백, 주문부터 배송까지의 흐름을 검증한다.
+2. 미출고 수량의 전체·부분 취소, 실제 출고와 배송 완료를 연결하고 분할 배송 중 부족분 복구와 주문 상태 전이를 검증했다.
 3. 입고 지연·고객 간 교환, 부분 반품·보충을 순차적으로 검토한다. 핵심 13개 테이블과 재할당 작업 테이블을 사용하며 품목별 반품 기록은 후속 설계다.
 4. JUnit Jupiter와 PostgreSQL Testcontainers로 상태 전이·락·롤백을 검증한 뒤, 동일 입력에서 거리 우선·출고 건수 우선·종합 평가를 비교한다. k6로 처리량·응답 시간·오류율을 측정할 계획이다.
 

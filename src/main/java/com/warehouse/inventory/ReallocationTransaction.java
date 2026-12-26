@@ -67,7 +67,7 @@ public class ReallocationTransaction {
         var locked = jobs.lockOrder(job.orderId());
         if (locked.isEmpty()) return;
         var order = locked.get();
-        boolean paid = "CONFIRMED".equals(order.status());
+        boolean paid = "CONFIRMED".equals(order.status()) || "SHIPPING".equals(order.status());
         jobs.lockItems(job.orderId());
         var claim = jobs.claim(job, false);
         if ("CANCELLED".equals(order.status()) || "EXPIRED".equals(order.status())
