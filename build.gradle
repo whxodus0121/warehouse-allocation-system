@@ -36,3 +36,25 @@ dependencies {
 tasks.named('test') {
     useJUnitPlatform()
 }
+
+sourceSets {
+    benchmark {
+        compileClasspath = configurations.testCompileClasspath
+        runtimeClasspath = output + configurations.testRuntimeClasspath
+    }
+}
+
+tasks.register('inventoryBenchmark', JavaExec) {
+    group = 'verification'
+    description = 'Run the PostgreSQL inventory pilot or use -PbenchmarkProfile=main'
+    classpath = sourceSets.benchmark.runtimeClasspath
+    mainClass = 'com.warehouse.benchmark.InventoryBenchmark'
+    javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(21) }
+    maxHeapSize = '256m'
+    def profile = providers.gradleProperty('benchmarkProfile').getOrElse('pilot')
+    if (!(profile in ['pilot', 'main'])) throw new GradleException('Use pilot or main')
+    def full = profile == 'main'
+    args layout.buildDirectory.dir(full ? 'inventory-main' : 'inventory-benchmark').get().asFile,
+         full ? '5' : providers.gradleProperty('maxAttempts').getOrElse('5'),
+         full ? '0' : providers.gradleProperty('retryDelayMs').getOrElse('0'), profile
+}

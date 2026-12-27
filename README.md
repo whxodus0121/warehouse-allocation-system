@@ -274,7 +274,7 @@ PostgreSQL 18.7 Testcontainers, Java 21.0.13.1, Gradle 8.14.9, Docker Desktop Li
 | 두 번째 예약 INSERT 강제 실패 | 1 | HTTP 500, 전체 롤백 | 주문·키·두 재고의 예약량과 HELD 합계 모두 원복, 동일 키 재시도 성공 |
 | SQLSTATE 40P01 주입 | 1 | 새 거래에서 재시도 성공 | 주문·키 각각 1건, 재고별 HELD 합계 일치 |
 
-100개 경쟁 요청은 Java 가상 스레드와 시작 래치를 사용했다. 이 결과는 정합성 확인이며 처리량 또는 응답 시간 벤치마크는 수행하지 않았다. 40P01은 DB 트리거에서 주입해 검증했으며 실제 잠금 순환 교착 및 재시도 소진은 후속 검증 대상이다.
+100개 경쟁 요청은 Java 가상 스레드와 시작 래치를 사용해 주문 정합성을 확인했다. 아래 단일 재고 벤치마크와 별개이며 주문 API의 처리량과 응답 시간은 측정하지 않았다. 40P01은 DB 트리거에서 주입해 검증했으며 실제 잠금 순환 교착 및 재시도 소진은 후속 검증 대상이다.
 
 ### 모의 결제 검증
 
@@ -358,6 +358,33 @@ PostgreSQL 18.7 Testcontainers, Java 21.0.13.1, Gradle 8.14.9, Docker Desktop Li
 | Spring Data JPA · Spring JDBC | 주문과 상태 저장에는 JPA를 사용하고, 재고와 용량에는 JDBC 조건부 갱신을 사용한다. 같은 트랜잭션에서 두 변경이 함께 롤백되는지 검증한다. |
 | Spring Security · HTTP Basic | 로컬 계정의 인증 및 역할 경계를 구성하고 고객 ID를 인증 주체에서 해석한다. |
 | Docker Compose · Testcontainers | 개발 DB를 유지하면서 테스트 실행 시 독립적인 실행 환경을 구성한다. |
+
+## 재고 동시성 제어 방식 비교 실험
+
+한 요청이 재고 한 행에서 1개를 예약할 때 요청 집중도와 품절 여부가 처리량에 미치는 영향을 비교했다. PostgreSQL 18.7 Testcontainers의 독립 테이블에서 JDBC, READ COMMITTED, 최대 50개 연결을 공통으로 사용했다. [예비 실험 10만 8천 건](docs/benchmarks/inventory-pilot/README.md)에 이어 [본 실험 110만 건과 CSV](docs/benchmarks/inventory-main/README.md)를 기록했다.
+
+본 실험의 **재고 충분 90만 건**은 작업자 1·10·50명, 재고 1·100·10,000행에서 방식별로 5,000건씩 5회 측정했다. 아래는 방식별 225,000건의 합산 결과다. TPS는 롤백을 포함한 초당 거래 시도 수이고 Goodput은 초당 예약 성공 수다.
+
+| 방식 | 성공률 | TPS | Goodput | 재시도 |
+|---|---:|---:|---:|---:|
+| A 조건부 UPDATE | 100% | 575.18 | 575.18 | 0 |
+| B SELECT FOR UPDATE 후 일반 UPDATE | 100% | 522.67 | 522.67 | 0 |
+| C 낙관적 락과 version 검증 | 89.50% | 875.91 | 479.77 | 142,666 |
+| D SELECT FOR UPDATE 후 조건부 UPDATE | 100% | 521.01 | 521.01 | 0 |
+
+- A는 9개 조건 중 7개에서 Goodput이 가장 높았다. C는 작업자 50명일 때 1행에 집중하면 5회 시도 한도에서 45.29%만 성공했고, 10,000행에 분산하면 100% 성공했다. 충돌로 재시도가 늘면 TPS가 높아도 성공 처리량은 낮을 수 있다.
+- **재고 부족 20만 건**에서는 작업자 10·50명이 한 행의 100개를 두고 경쟁했다. 매회 정확히 100개가 예약됐다. 50명에서 A와 C의 100번째 성공 응답까지 걸린 시간 중앙값은 각각 380ms와 769ms였다. 이후 시작한 요청의 부족 응답은 각각 초당 10,623건과 11,916건이었다. 재고를 확보하는 속도와 품절 후 거절하는 속도는 구분해야 한다.
+
+단일 수량 변경은 조건부 UPDATE 한 번으로 효율적으로 처리할 수 있다. 실제 주문은 여러 센터의 실물·입고 예정 재고, 날짜별 출고 용량과 부족 예약 보호량을 함께 고려한다. [주문 생성 거래](src/main/java/com/warehouse/order/OrderCreationTransaction.java)는 후보 재고를 잠근 뒤 최신 데이터를 다시 읽어 할당 계획을 계산한다. 계산 중 다른 거래가 잠근 재고를 변경하지 못하게 하고, [조건부 UPDATE](src/main/java/com/warehouse/inventory/InventoryRepository.java)로 최종 가용량을 검증한다.
+
+계산 중에도 잠금을 보유하므로 대기가 길어질 수 있다. B보다 D의 합산 Goodput이 약 0.32% 낮았지만 통계적 유의성은 확인하지 않았다. 이 실험만으로 실제 다중 재고 처리 성능이나 현재 방식의 최적성을 판단할 수 없다. 주문 단위 부하와 DB 잠금 대기는 별도로 측정할 과제다.
+
+Java 21과 Docker가 준비된 환경에서 아래 두 명령은 각각 예비 실험과 본 실험을 실행한다. 일반 빌드에는 포함되지 않는다.
+
+```powershell
+.\gradlew.bat inventoryBenchmark
+.\gradlew.bat inventoryBenchmark -PbenchmarkProfile=main
+```
 
 ## 구현 순서와 검증 계획
 
