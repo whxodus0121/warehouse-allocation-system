@@ -1,0 +1,16 @@
+received/claims/units=800/100/335
+server_version=18.7 (Debian 18.7-1.pgdg13+5)
+transaction_isolation=read committed
+fsync=on
+synchronous_commit=on
+full_page_writes=on
+shared_buffers=128MB
+work_mem=4MB
+jit=on
+jit_above_cost=100000
+plan_cache_mode=auto
+auto_explain.log_nested_statements=on
+auto_explain.log_buffers=on
+auto_explain.log_timing=off
+auto_explain.log_analyze=on
+track_io_timing=off

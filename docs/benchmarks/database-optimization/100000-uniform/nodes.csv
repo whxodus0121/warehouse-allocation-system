@@ -1,0 +1,127 @@
+indexes,operation,path,node,relation,index_name,estimate,actual,loops,removed_filter,shared_hit,shared_read
+A,normal_function,0,Result,,,1,1.0,1,,75227,0
+A,normal_body,0,Aggregate,,,1,1.0,1,,75227,0
+A,normal_body,0.0,Nested Loop,,,1,10.0,1,,75227,0
+A,normal_body,0.0.0,Merge Join,,,1,10.0,1,,75197,0
+A,normal_body,0.0.0.0,Nested Loop,,,110,100.0,1,,75083,0
+A,normal_body,0.0.0.0.0,Index Scan,reservations,idx_reservations_incoming_priority,1087,1000.0,1,99000,72083,0
+A,normal_body,0.0.0.0.1,Index Scan,order_items,order_items_pkey,1,0.1,1000,1,3000,0
+A,normal_body,0.0.0.1,Sort,,,80,11.0,1,,114,0
+A,normal_body,0.0.0.1.0,Bitmap Heap Scan,incoming_stocks,,80,80.0,1,920,114,0
+A,normal_body,0.0.0.1.0.0,Bitmap Index Scan,,idx_incoming_product_arrival,1000,1000.0,1,,2,0
+A,normal_body,0.0.1,Index Scan,orders,orders_pkey,1,1.0,10,0,30,0
+A,normal_body,0.1,Nested Loop,,,1,10.0,1,0,75227,0
+A,normal_body,0.1.0,CTE Scan,,,1,10.0,1,,75227,0
+A,normal_body,0.1.1,Result,,,0,0.0,10,,0,0
+A,hot_function,0,Result,,,1,1.0,1,,75227,0
+A,candidate_function,0,Nested Loop,,,8,420.0,1,,752299,0
+A,candidate_function,0.0,Seq Scan,warehouse_capacities,,20,20.0,1,0,1,0
+A,candidate_function,0.1,Materialize,,,4,210.0,20,,752298,0
+A,candidate_function,0.1.0,Hash Join,,,4,210.0,1,,752298,0
+A,candidate_function,0.1.0.0,Append,,,50,210.0,1,,752297,0
+A,candidate_function,0.1.0.0.0,Seq Scan,inventory,,10,10.0,1,90,752272,0
+A,candidate_function,0.1.0.0.1,Bitmap Heap Scan,incoming_stocks,,40,200.0,1,0,25,0
+A,candidate_function,0.1.0.0.1.0,Bitmap Index Scan,,idx_incoming_product_arrival,200,200.0,1,,2,0
+A,candidate_function,0.1.0.1,Hash,,,10,10.0,1,,1,0
+A,candidate_function,0.1.0.1.0,Seq Scan,warehouse_delivery_regions,,10,10.0,1,0,1,0
+A,hot_body,0,Aggregate,,,1,1.0,1,,75227,0
+A,hot_body,0.0,Nested Loop,,,1,10.0,1,,75227,0
+A,hot_body,0.0.0,Merge Join,,,1,10.0,1,,75197,0
+A,hot_body,0.0.0.0,Nested Loop,,,110,100.0,1,,75083,0
+A,hot_body,0.0.0.0.0,Index Scan,reservations,idx_reservations_incoming_priority,1087,1000.0,1,99000,72083,0
+A,hot_body,0.0.0.0.1,Index Scan,order_items,order_items_pkey,1,0.1,1000,1,3000,0
+A,hot_body,0.0.0.1,Sort,,,80,11.0,1,,114,0
+A,hot_body,0.0.0.1.0,Bitmap Heap Scan,incoming_stocks,,80,80.0,1,920,114,0
+A,hot_body,0.0.0.1.0.0,Bitmap Index Scan,,idx_incoming_product_arrival,1000,1000.0,1,,2,0
+A,hot_body,0.0.1,Index Scan,orders,orders_pkey,1,1.0,10,0,30,0
+A,hot_body,0.1,Nested Loop,,,1,10.0,1,0,75227,0
+A,hot_body,0.1.0,CTE Scan,,,1,10.0,1,,75227,0
+A,hot_body,0.1.1,Result,,,0,0.0,10,,0,0
+B,normal_function,0,Result,,,1,1.0,1,,75216,0
+B,normal_body,0,Aggregate,,,1,1.0,1,,75216,0
+B,normal_body,0.0,Nested Loop,,,1,10.0,1,,75216,0
+B,normal_body,0.0.0,Merge Join,,,1,10.0,1,,75186,0
+B,normal_body,0.0.0.0,Nested Loop,,,110,100.0,1,,75083,0
+B,normal_body,0.0.0.0.0,Index Scan,reservations,idx_reservations_incoming_priority,1087,1000.0,1,99000,72083,0
+B,normal_body,0.0.0.0.1,Index Scan,order_items,order_items_pkey,1,0.1,1000,1,3000,0
+B,normal_body,0.0.0.1,Sort,,,80,11.0,1,,103,0
+B,normal_body,0.0.0.1.0,Bitmap Heap Scan,incoming_stocks,,80,80.0,1,20,103,0
+B,normal_body,0.0.0.1.0.0,Bitmap Index Scan,,idx_incoming_origin,100,100.0,1,,3,0
+B,normal_body,0.0.1,Index Scan,orders,orders_pkey,1,1.0,10,0,30,0
+B,normal_body,0.1,Nested Loop,,,1,10.0,1,0,75216,0
+B,normal_body,0.1.0,CTE Scan,,,1,10.0,1,,75216,0
+B,normal_body,0.1.1,Result,,,0,0.0,10,,0,0
+B,hot_function,0,Result,,,1,1.0,1,,75215,0
+B,candidate_function,0,Nested Loop,,,8,420.0,1,,752196,0
+B,candidate_function,0.0,Seq Scan,warehouse_capacities,,20,20.0,1,0,1,0
+B,candidate_function,0.1,Materialize,,,4,210.0,20,,752195,0
+B,candidate_function,0.1.0,Hash Join,,,4,210.0,1,,752195,0
+B,candidate_function,0.1.0.0,Append,,,50,210.0,1,,752194,0
+B,candidate_function,0.1.0.0.0,Seq Scan,inventory,,10,10.0,1,90,752158,0
+B,candidate_function,0.1.0.0.1,Bitmap Heap Scan,incoming_stocks,,40,200.0,1,0,36,0
+B,candidate_function,0.1.0.0.1.0,Bitmap Index Scan,,idx_incoming_product_arrival,200,324.0,1,,2,0
+B,candidate_function,0.1.0.1,Hash,,,10,10.0,1,,1,0
+B,candidate_function,0.1.0.1.0,Seq Scan,warehouse_delivery_regions,,10,10.0,1,0,1,0
+B,hot_body,0,Aggregate,,,1,1.0,1,,75215,0
+B,hot_body,0.0,Nested Loop,,,1,10.0,1,,75215,0
+B,hot_body,0.0.0,Merge Join,,,1,10.0,1,,75185,0
+B,hot_body,0.0.0.0,Nested Loop,,,110,100.0,1,,75083,0
+B,hot_body,0.0.0.0.0,Index Scan,reservations,idx_reservations_incoming_priority,1087,1000.0,1,99000,72083,0
+B,hot_body,0.0.0.0.1,Index Scan,order_items,order_items_pkey,1,0.1,1000,1,3000,0
+B,hot_body,0.0.0.1,Sort,,,80,11.0,1,,102,0
+B,hot_body,0.0.0.1.0,Bitmap Heap Scan,incoming_stocks,,80,80.0,1,20,102,0
+B,hot_body,0.0.0.1.0.0,Bitmap Index Scan,,idx_incoming_origin,100,100.0,1,,2,0
+B,hot_body,0.0.1,Index Scan,orders,orders_pkey,1,1.0,10,0,30,0
+B,hot_body,0.1,Nested Loop,,,1,10.0,1,0,75215,0
+B,hot_body,0.1.0,CTE Scan,,,1,10.0,1,,75215,0
+B,hot_body,0.1.1,Result,,,0,0.0,10,,0,0
+C,hot_body,0,Aggregate,,,1,1.0,1,,4118,0
+C,hot_body,0.0,Nested Loop,,,1,10.0,1,,4118,0
+C,hot_body,0.0.0,Merge Join,,,1,10.0,1,,4088,0
+C,hot_body,0.0.0.0,Nested Loop,,,110,100.0,1,,4006,0
+C,hot_body,0.0.0.0.0,Index Scan,reservations,idx_shortfall_source,1087,1000.0,1,,1006,0
+C,hot_body,0.0.0.0.1,Index Scan,order_items,order_items_pkey,1,0.1,1000,1,3000,0
+C,hot_body,0.0.0.1,Sort,,,80,11.0,1,,82,0
+C,hot_body,0.0.0.1.0,Bitmap Heap Scan,incoming_stocks,,80,80.0,1,,82,0
+C,hot_body,0.0.0.1.0.0,Bitmap Index Scan,,idx_incoming_origin,80,80.0,1,,2,0
+C,hot_body,0.0.1,Index Scan,orders,orders_pkey,1,1.0,10,0,30,0
+C,hot_body,0.1,Nested Loop,,,1,10.0,1,0,4118,0
+C,hot_body,0.1.0,CTE Scan,,,1,10.0,1,,4118,0
+C,hot_body,0.1.1,Result,,,0,0.0,10,,0,0
+C,candidate_stored,0,Nested Loop,,,8,420.0,1,,52,0
+C,candidate_stored,0.0,Seq Scan,warehouse_capacities,,20,20.0,1,0,1,0
+C,candidate_stored,0.1,Materialize,,,4,210.0,20,,51,0
+C,candidate_stored,0.1.0,Hash Join,,,4,210.0,1,,51,0
+C,candidate_stored,0.1.0.0,Append,,,50,210.0,1,,50,0
+C,candidate_stored,0.1.0.0.0,Seq Scan,inventory,,10,10.0,1,90,2,0
+C,candidate_stored,0.1.0.0.1,Bitmap Heap Scan,incoming_stocks,,40,200.0,1,0,48,0
+C,candidate_stored,0.1.0.0.1.0,Bitmap Index Scan,,idx_incoming_product_arrival,200,433.0,1,,3,0
+C,candidate_stored,0.1.0.1,Hash,,,10,10.0,1,,1,0
+C,candidate_stored,0.1.0.1.0,Seq Scan,warehouse_delivery_regions,,10,10.0,1,0,1,0
+C,hot_function,0,Result,,,1,1.0,1,,4118,0
+C,normal_stored,0,Seq Scan,inventory,,1,1.0,1,99,2,0
+C,hot_stored,0,Seq Scan,inventory,,1,1.0,1,99,2,0
+C,normal_body,0,Aggregate,,,1,1.0,1,,4119,0
+C,normal_body,0.0,Nested Loop,,,1,10.0,1,,4119,0
+C,normal_body,0.0.0,Merge Join,,,1,10.0,1,,4089,0
+C,normal_body,0.0.0.0,Nested Loop,,,110,100.0,1,,4006,0
+C,normal_body,0.0.0.0.0,Index Scan,reservations,idx_shortfall_source,1087,1000.0,1,,1006,0
+C,normal_body,0.0.0.0.1,Index Scan,order_items,order_items_pkey,1,0.1,1000,1,3000,0
+C,normal_body,0.0.0.1,Sort,,,80,11.0,1,,83,0
+C,normal_body,0.0.0.1.0,Bitmap Heap Scan,incoming_stocks,,80,80.0,1,,83,0
+C,normal_body,0.0.0.1.0.0,Bitmap Index Scan,,idx_incoming_origin,80,80.0,1,,3,0
+C,normal_body,0.0.1,Index Scan,orders,orders_pkey,1,1.0,10,0,30,0
+C,normal_body,0.1,Nested Loop,,,1,10.0,1,0,4119,0
+C,normal_body,0.1.0,CTE Scan,,,1,10.0,1,,4119,0
+C,normal_body,0.1.1,Result,,,0,0.0,10,,0,0
+C,normal_function,0,Result,,,1,1.0,1,,4119,0
+C,candidate_function,0,Nested Loop,,,8,420.0,1,,41238,0
+C,candidate_function,0.0,Seq Scan,warehouse_capacities,,20,20.0,1,0,1,0
+C,candidate_function,0.1,Materialize,,,4,210.0,20,,41237,0
+C,candidate_function,0.1.0,Hash Join,,,4,210.0,1,,41237,0
+C,candidate_function,0.1.0.0,Append,,,50,210.0,1,,41236,0
+C,candidate_function,0.1.0.0.0,Seq Scan,inventory,,10,10.0,1,90,41188,0
+C,candidate_function,0.1.0.0.1,Bitmap Heap Scan,incoming_stocks,,40,200.0,1,0,48,0
+C,candidate_function,0.1.0.0.1.0,Bitmap Index Scan,,idx_incoming_product_arrival,200,433.0,1,,3,0
+C,candidate_function,0.1.0.1,Hash,,,10,10.0,1,,1,0
+C,candidate_function,0.1.0.1.0,Seq Scan,warehouse_delivery_regions,,10,10.0,1,0,1,0

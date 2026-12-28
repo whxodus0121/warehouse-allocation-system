@@ -4,6 +4,8 @@ import java.time.LocalDate;
 import java.time.OffsetDateTime;
 import java.util.List;
 
+import javax.sql.DataSource;
+
 import com.warehouse.common.ApiException;
 import com.warehouse.inventory.ReallocationScheduler;
 import com.warehouse.inventory.ReallocationTransaction;
@@ -13,12 +15,14 @@ import com.warehouse.order.CreateOrderResponse;
 import com.warehouse.order.OrderExpirationTransaction;
 import com.warehouse.order.OrderService;
 import com.warehouse.order.PaymentService;
+import org.flywaydb.core.Flyway;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.databind.ObjectMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -420,6 +424,94 @@ class ReallocationIntegrationTests {
         transaction.recordFailure(shortage.job(), 6, true);
         assertThat(job(shortage)).isEqualTo(failed);
         assertThat(data.reservationStatus(shortage.reservation())).isEqualTo("SHORTFALL");
+    }
+
+    @Test
+    void protectionUsesOnlyEarlierEligibleClaimsAndFallsBackToAllForUnknownOwners() {
+        seedAndCheckClaims();
+    }
+
+    @Test
+    void upgradeFromV3PreservesClaimsAndRecoveryResults(@Autowired DataSource source,
+                                                        @Autowired TransactionTemplate transactions) {
+        String schema = "protection_upgrade";
+        Flyway.configure().dataSource(source).schemas(schema).defaultSchema(schema).target("3").load().migrate();
+        var before = transactions.execute(status -> {
+            jdbc.sql("SET LOCAL search_path TO protection_upgrade").update();
+            data = new ExpirationTestData(jdbc);
+            seedAndCheckClaims();
+            return protectionSnapshot();
+        });
+        var upgrade = Flyway.configure().dataSource(source).schemas(schema).defaultSchema(schema).target("4").load();
+        assertThat(upgrade.migrate().migrationsExecuted).isOne();
+        assertThat(upgrade.migrate().migrationsExecuted).isZero();
+        var after = transactions.execute(status -> {
+            jdbc.sql("SET LOCAL search_path TO protection_upgrade").update();
+            return protectionSnapshot();
+        });
+        assertThat(after).isEqualTo(before);
+    }
+
+    private List<String> protectionSnapshot() {
+        var results = jdbc.sql("""
+                SELECT protected_quantity(?,?,owner_id)::text
+                FROM (SELECT id AS owner_id FROM reservations UNION ALL VALUES (NULL::bigint), (-1)) owners
+                ORDER BY owner_id
+                """).params(data.warehouse, data.product).query(String.class).list();
+        assertThat(results).hasSize(11);
+        assertThat(jdbc.sql("""
+                SELECT provolatile='s' AND prorettype='bigint'::regtype
+                       AND proargnames=ARRAY['center','product','recovering']
+                FROM pg_proc WHERE oid='protected_quantity(bigint,bigint,bigint)'::regprocedure
+                """).query(Boolean.class).single()).isTrue();
+        return List.of(snapshot("orders"), snapshot("order_items"), snapshot("incoming_stocks"),
+                snapshot("reservations"), results.toString());
+    }
+
+    private void seedAndCheckClaims() {
+        long pending = claim(data.warehouse, data.product, "PENDING", "SHORTFALL", 7);
+        long paid = claim(data.warehouse, data.product, "CONFIRMED", "SHORTFALL", 2);
+        long shipping = claim(data.warehouse, data.product, "SHIPPING", "SHORTFALL", 3);
+        long late = claim(data.warehouse, data.product, "CONFIRMED", "SHORTFALL", 11);
+        long expired = claim(data.warehouse, data.product, "PENDING", "SHORTFALL", 13);
+        long cancelled = claim(data.warehouse, data.product, "CONFIRMED", "CANCELLED", 5);
+        claim(data.warehouse, data.product, "PENDING", "EXPIRED", 17);
+        long elsewhere = claim(data.warehouse(), data.product, "CONFIRMED", "SHORTFALL", 19);
+        long otherProduct = claim(data.warehouse, data.product(), "CONFIRMED", "SHORTFALL", 23);
+        jdbc.sql("""
+                UPDATE orders SET delivery_deadline=statement_timestamp()-interval '1 minute'
+                WHERE id=(SELECT oi.order_id FROM order_items oi JOIN reservations r ON r.order_item_id=oi.id
+                          WHERE r.id=?)
+                """).param(late).update();
+        jdbc.sql("""
+                UPDATE orders SET created_at=statement_timestamp()-interval '11 minutes',
+                                  expires_at=statement_timestamp()-interval '1 minute'
+                WHERE id=(SELECT oi.order_id FROM order_items oi JOIN reservations r ON r.order_item_id=oi.id
+                          WHERE r.id=?)
+                """).param(expired).update();
+        // All priority timestamps tie. The unpaid reservation has the smallest ID.
+        assertThat(number("SELECT protected_quantity(?,?,NULL)",data.warehouse,data.product)).isEqualTo(12);
+        assertThat(number("SELECT protected_quantity(?,?,?)",data.warehouse,data.product,paid)).isZero();
+        assertThat(number("SELECT protected_quantity(?,?,?)",data.warehouse,data.product,shipping)).isEqualTo(2);
+        assertThat(number("SELECT protected_quantity(?,?,?)",data.warehouse,data.product,pending)).isEqualTo(5);
+        for (long inactive : List.of(late,expired,cancelled,elsewhere,otherProduct,-1L)) {
+            assertThat(number("SELECT protected_quantity(?,?,?)",data.warehouse,data.product,inactive)).isEqualTo(12);
+        }
+        assertThat(number("SELECT protected_quantity(?,?,NULL)",data.warehouse(),data.product)).isZero();
+    }
+
+    private long claim(long warehouse, long product, String orderStatus, String status, int quantity) {
+        long item = data.item(data.order(orderStatus, 500), product, quantity);
+        return number("""
+                WITH lot AS (
+                    INSERT INTO incoming_stocks(warehouse_id,product_id,expected_quantity,received_quantity,
+                                                received_at,status)
+                    VALUES (?,?,?,0,statement_timestamp(),'RECEIVED') RETURNING id
+                )
+                INSERT INTO reservations(order_item_id,incoming_stock_id,quantity,status,created_at,priority_at)
+                SELECT ?,id,?,?,statement_timestamp(),timestamptz '2025-01-01 00:00:00+00' FROM lot
+                RETURNING id
+                """, warehouse,product,quantity,item,quantity,status);
     }
 
     private record Shortage(long job, long reservation, long order) {}

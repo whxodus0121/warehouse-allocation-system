@@ -1,0 +1,9 @@
+server_version=18.7 (Debian 18.7-1.pgdg13+5)
+transaction_isolation=read committed
+shared_buffers=128MB
+work_mem=4MB
+effective_cache_size=4GB
+random_page_cost=4
+fsync=on
+synchronous_commit=on
+full_page_writes=on

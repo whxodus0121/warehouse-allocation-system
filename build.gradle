@@ -58,3 +58,35 @@ tasks.register('inventoryBenchmark', JavaExec) {
          full ? '5' : providers.gradleProperty('maxAttempts').getOrElse('5'),
          full ? '0' : providers.gradleProperty('retryDelayMs').getOrElse('0'), profile
 }
+
+tasks.register('databaseOptimization', JavaExec) {
+    group = 'verification'
+    description = 'Measure SHORTFALL indexes and protected quantity in an isolated PostgreSQL container'
+    classpath = sourceSets.benchmark.runtimeClasspath
+    mainClass = 'com.warehouse.benchmark.DatabaseOptimization'
+    javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(21) }
+    maxHeapSize = '384m'
+    args layout.buildDirectory.dir('database-optimization').get().asFile,
+         providers.gradleProperty('reservations').getOrElse('10000')
+}
+
+tasks.register('diagnoseProtectedQuantity', JavaExec) {
+    group = 'verification'
+    description = 'Trace protected_quantity in an isolated PostgreSQL container'
+    classpath = sourceSets.benchmark.runtimeClasspath
+    mainClass = 'com.warehouse.benchmark.ProtectionDiagnosis'
+    javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(21) }
+    args layout.buildDirectory.dir('protection-diagnosis').get().asFile
+}
+
+tasks.register('verifyProtectedQuantity', JavaExec) {
+    group = 'verification'
+    description = 'Compare protection queries on disposable PostgreSQL with the production indexes'
+    classpath = sourceSets.benchmark.runtimeClasspath
+    mainClass = 'com.warehouse.benchmark.ProtectionComparison'
+    javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(21) }
+    maxHeapSize = '384m'
+    def migrate = providers.gradleProperty('compareV4').isPresent()
+    args layout.buildDirectory.dir(migrate ? 'protection-v4' : 'protection-comparison').get().asFile,
+         migrate ? 'v4' : 'probe'
+}

@@ -138,9 +138,9 @@ class LocalFoundationTests {
         var arrivals = jdbc.sql("SELECT id, expected_arrival_at FROM incoming_stocks ORDER BY id")
                 .query().listOfRows();
         assertThat(flyway.info().applied()).extracting(m -> m.getVersion().toString())
-                .containsExactly("1", "1.1", "2", "3");
+                .containsExactly("1", "1.1", "2", "3", "4");
         assertThat(flyway.migrate().migrationsExecuted).isZero();
-        assertThat(flyway.info().applied()).hasSize(4);
+        assertThat(flyway.info().applied()).hasSize(5);
         assertThat(count("customers")).isEqualTo(100);
         assertThat(count("customer_addresses")).isEqualTo(100);
         assertThat(jdbc.sql("SELECT id, physical_quantity FROM inventory ORDER BY id").query().listOfRows())
@@ -159,6 +159,10 @@ class LocalFoundationTests {
                 .locations("classpath:db/migration", "classpath:db/local").target("2").load();
         assertThat(v2.migrate().migrationsExecuted).isOne();
         assertThat(v2.migrate().migrationsExecuted).isZero();
+        var v3 = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema)
+                .locations("classpath:db/migration", "classpath:db/local").target("3").load();
+        assertThat(v3.migrate().migrationsExecuted).isOne();
+        assertThat(v3.migrate().migrationsExecuted).isZero();
         var upgrade = Flyway.configure().dataSource(dataSource).schemas(schema).defaultSchema(schema)
                 .locations("classpath:db/migration", "classpath:db/local").load();
         assertThat(upgrade.migrate().migrationsExecuted).isOne();

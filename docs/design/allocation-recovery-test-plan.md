@@ -126,7 +126,7 @@ D = 각 출고 건의 센터 → 배송 지역 대표 지점 거리 합(km)
 
 부족분 생성·해소 및 만료와 실물 신규 확보는 같은 원센터 inventory 행을 잠근다. 다른 센터로 해결해도 원센터를 잠그고, 잠금 이후 별도 문장에서 최신 보호량을 읽으며 수량 증가 조건에서도 재검사한다. 우선권은 부족 입고 커밋 후 적용하고 기존 확정 예약을 소급 해제하지 않는다.
 
-inventory.protected_quantity를 두면 조회 시 집계를 줄일 수 있지만 생성·재할당·만료·기한 경과 때마다 동기화와 보정이 필요하다. 현재는 원본 예약을 직접 집계한다. 대가로 인기 상품의 부족 예약이 많을수록 조회와 잠금 보유 비용이 증가할 수 있다. 비정규화는 구현하지 않았다. 향후 같은 데이터 분포에서 실행 계획, 읽은 행 수, 대기 시간, 처리량과 집계 불일치 여부를 비교한다.
+현재는 원본 예약을 집계한다. [인덱스와 저장 합계 실험](../benchmarks/database-optimization/README.md)에서 고정된 신규 주문 조회는 저장 합계가 빨랐다. 단일 합계로 복구 대상보다 앞선 권리를 계산할 수 없고, 쓰기 없이 만료·납기가 지나도 값이 바뀌므로 업무 DB에는 도입하지 않았다. [함수 내부 계획 진단](../benchmarks/database-optimization/diagnosis/README.md)과 [V4 업무 함수 비교](../benchmarks/database-optimization/protection-v4/README.md)는 SQL 비용을 다룬다. 동시 복구 중 원센터 잠금 대기와 전체 처리량은 별도 검증 대상이다.
 
 ### 15~16. 출고 이후 취소 및 부분 반품 (후속 설계, 현재 출고분 취소는 409)
 
@@ -320,4 +320,4 @@ check에 단위·통합·E2E 작업을 연결한다. 로컬 실행 데이터와 
 - [센터 공개 소재지](https://jlab.incruit.com/jobs/2611110001853) · [행정안전부 주민등록 인구통계](https://jumin.mois.go.kr/) · [경기도 청사 및 출장소](https://www.data.go.kr/data/15057551/openapi.do)
 - [OSRM Table 서비스](https://project-osrm.org/docs/v26.6.1/http) · [대한민국 도로망 추출본](https://download.geofabrik.de/asia/south-korea.html) · [OpenStreetMap 이용 조건](https://www.openstreetmap.org/copyright)
 
-문서의 실행 기준은 계획이다. 의존성 해석, 이미지 다운로드, 실데이터 전수 매칭, SQL 마이그레이션, 장애 주입 및 성능 측정은 아직 수행하지 않았다.
+초안의 실행 기준과 현재 검증 결과는 구분한다. [회귀 검증](../../README.md)과 [보호량 성능 실험](../benchmarks/database-optimization/README.md)은 격리된 PostgreSQL에서 수행했다. 실데이터 전수 매칭과 운영 부하에서의 성능 검증은 남아 있다.

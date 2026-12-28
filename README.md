@@ -181,27 +181,27 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/v1/incoming-stocks/$incomingId
 
 ## 데이터 접근과 검증
 
-- [Flyway V1](src/main/resources/db/migration/V1__create_core_schema.sql)이 제약조건과 인덱스를 포함한 스키마를 생성한다. [V2](src/main/resources/db/migration/V2__reallocation_jobs.sql)는 reallocation_jobs와 보호량 조회 함수, 인덱스를 추가한다. [V3](src/main/resources/db/migration/V3__protect_shipping_shortfalls.sql)는 SHIPPING 주문의 부족분 보호를 유지한다. 기존 V1과 개발용 V1.1은 유지한다. Hibernate는 `ddl-auto=validate`로 JPA 매핑과 실제 스키마의 불일치를 기동 시 검사한다.
+- [Flyway V1](src/main/resources/db/migration/V1__create_core_schema.sql)이 제약조건과 인덱스를 포함한 스키마를 생성한다. [V2](src/main/resources/db/migration/V2__reallocation_jobs.sql)는 reallocation_jobs와 보호량 조회 함수, 인덱스를 추가한다. [V3](src/main/resources/db/migration/V3__protect_shipping_shortfalls.sql)는 SHIPPING 주문의 부족분 보호를 유지한다. [V4](src/main/resources/db/migration/V4__avoid_repeated_shortfall_scans.sql)는 부족분 보호 정책을 유지하고 자기 예약 조회를 비상관 서브쿼리로 분리한다. 기존 마이그레이션과 개발용 시드는 그대로 둔다. Hibernate는 `ddl-auto=validate`로 JPA 매핑과 실제 스키마의 불일치를 기동 시 검사한다.
 - 신규 주문과 예약은 JPA로 관리한다. 주문 상품은 주문과 함께 저장한다. 만료 경로는 조건부 상태 전이·RETURNING 검증에 JDBC를 사용하며 같은 거래에서 JPA 관리 객체를 읽거나 수정하지 않는다. 실물·예정 재고와 출고 용량은 JDBC로만 읽고 변경해 JPA 캐시와 DB 값이 어긋날 위험을 줄인다.
 - JDBC 조건부 `UPDATE`는 잔여량 검사와 수량 증가를 한 문장으로 처리한다. 별도 조회 후 갱신하는 사이에 값이 바뀌는 문제를 줄이며, 변경 행 수가 0이면 확보되지 않은 것으로 판단할 수 있다.
 - Docker 엔진을 실행한 상태에서 `.\gradlew.bat clean build`로 검증한다. Testcontainers에서 PostgreSQL 18.7을 실행한다. 기본 프로필 테스트는 `warehouse_test`를, 로컬 프로필 테스트는 별도 컨테이너의 `warehouse_dev`를, 만료 테스트는 `warehouse_expiration_test`를 사용해 실제 개발 데이터와 분리한다. 테스트에는 Compose DB와 개발 비밀번호가 필요 없다.
 
 ### 검증 결과
 
-PostgreSQL 18.7 Testcontainers를 포함한 `clean build`에서 XML 24개 기준 **221건 통과, 실패·오류·건너뜀 각 0건**을 확인했다. 기존 191건에 취소·출고·배송 완료 검증 30건을 추가했다.
+PostgreSQL 18.7 Testcontainers를 포함한 `clean build`에서 XML 24개 기준 **223건 통과, 실패·오류·건너뜀 각 0건**을 확인했다. 기존 221건에 보호량 정책 검증과 V3 → V4 데이터·반환값 보존 검증을 각각 1건 추가했다.
 
 | 테스트 | 건수 | 확인한 내용 |
 | --- | ---: | --- |
-| [스키마와 트랜잭션](src/test/java/com/warehouse/SchemaIntegrationTests.java) | 2 | 기본 프로필에서 V1·V2·V3 적용, 14개 테이블, 재실행 시 추가 적용 0건, JPA와 JDBC의 동시 롤백 |
+| [스키마와 트랜잭션](src/test/java/com/warehouse/SchemaIntegrationTests.java) | 2 | 기본 프로필에서 V1~V4 적용, 14개 테이블, 재실행 시 추가 적용 0건, JPA와 JDBC의 동시 롤백 |
 | [예정 재고 할당](src/test/java/com/warehouse/IncomingAllocationTests.java) | 6 | 혼합 예약, 출처 변경, 기한 재검증, 결제·만료와 집계 불일치 |
 | [입고 시각](src/test/java/com/warehouse/IncomingScheduleTests.java) | 2 | 검수·준비·배송 마감 경계와 날짜별 중복 방지 |
 | [정상·부족 입고](src/test/java/com/warehouse/ReceiptIntegrationTests.java) | 24 | 실제 운영자 HTTP, 결제 우선 배분·예약 분리·용량 반환, 장애 복구 |
 | [입고 경쟁](src/test/java/com/warehouse/IncomingConcurrencyTests.java) | 22 | 동시 예약, 중복 입고, 입고 분기 재시도·신규 주문·결제·만료·작업자 경합 |
-| [재할당 복구](src/test/java/com/warehouse/ReallocationIntegrationTests.java) | 17 | 원센터 보호·복수 센터·납기·오류와 재발견 |
+| [재할당 복구](src/test/java/com/warehouse/ReallocationIntegrationTests.java) | 19 | V3 → V4 결과 보존·원센터 보호·복구 순위·복수 센터·납기·오류와 재발견 |
 | [자동 재할당](src/test/java/com/warehouse/AutomaticReallocationTests.java) | 1 | 만료 스케줄러가 꺼진 상태에서 실제 주기 실행 |
 | [데이터 접근](src/test/java/com/warehouse/DatabaseIntegrationTests.java) | 14 | 주문 저장·재조회, 재고·용량 조건부 변경, 중복·수량·외래키·예약 출처 등 제약조건 |
 | [HTTP 상태 확인](src/test/java/com/warehouse/WarehouseApplicationTests.java) | 2 | 실제 서버 HTTP 200 및 UP, 로컬 프로필 외 인증 확인 경로 차단 |
-| [개발 기반](src/test/java/com/warehouse/LocalFoundationTests.java) | 9 | 초기 데이터·권역·날짜, 재마이그레이션, V1.1 → V2 → V3 업그레이드와 기존 데이터 보호, 계정 매핑·해시, 실제 HTTP 인증·역할·CSRF |
+| [개발 기반](src/test/java/com/warehouse/LocalFoundationTests.java) | 9 | 초기 데이터·권역·날짜, 재마이그레이션, V1.1 → V2 → V3 → V4 업그레이드와 기존 데이터 보호, 계정 매핑·해시, 실제 HTTP 인증·역할·CSRF |
 | [기본 할당 계산](src/test/java/com/warehouse/AllocationServiceTests.java) | 14 | 20km 동점, 권역 우선, 출고 마감, 날짜 간 재고 중복 방지, 상품 순위, 비용·기한 비교 |
 | [모의 결제 통합](src/test/java/com/warehouse/PaymentIntegrationTests.java) | 28 | 재할당, 분할, 용량, 멱등성, 실패 원복과 재시도 |
 | [결제 시각과 자동 만료](src/test/java/com/warehouse/PaymentTimingTests.java) | 4 | 실제 잠금 대기와 만료 선점 양방향 경쟁 |
@@ -336,7 +336,7 @@ PostgreSQL 18.7 Testcontainers, Java 21.0.13.1, Gradle 8.14.9, Docker Desktop Li
 ### 후속 구현 및 검증
 
 - 실제 순환 교착, JVM 강제 종료 후 재기동, PostgreSQL 연결 단절 후 재접속을 각각 재현해 미완료 작업의 재발견과 중복 확보 여부를 확인한다.
-- 대규모 데이터에서 SHORTFALL 실시간 집계 비용을 측정하고, 동일한 부하로 보호량 비정규화 방식과 비교한다. 재할당 작업 큐의 초당 완료 건수와 등록부터 완료까지의 지연 시간도 별도로 측정한다.
+- 보호량 집계와 저장 합계의 단일 연결 비교에 이어 혼합 부하에서 원센터 잠금 대기, 재할당 작업 큐의 초당 완료 건수와 완료 지연을 측정한다.
 - 지연 일정 변경과 고객 동의, 복구 실패 및 납기 경과 건의 운영자 처리 흐름을 설계하고 검증한다.
 - 실제 외부 결제 연동 전 승인 결과 저장, 보상 처리 및 장애 복구 기준을 정한다.
 - 멱등 키 보존 기간 후 정리 작업과 운송 중단 요청의 상태 전이를 검증한다.
@@ -385,6 +385,14 @@ Java 21과 Docker가 준비된 환경에서 아래 두 명령은 각각 예비 �
 .\gradlew.bat inventoryBenchmark
 .\gradlew.bat inventoryBenchmark -PbenchmarkProfile=main
 ```
+
+## SHORTFALL 보호량과 PostgreSQL 실행 계획
+
+예약 1만·10만·100만 건에서 일반 복합 인덱스와 부분 인덱스를 비교했다. 100만 건 균등 분포에서 후보 조회 중앙값은 일반 인덱스 구성 B의 3,405.67ms에서 업무 구성 C의 52.19ms로 줄었다. 인기 상품에 부족 권리가 몰린 경우에는 각각 143.38ms와 124.92ms였다. 저장 합계는 읽기가 빠르지만 만료·납기 경과와 복구 순위를 단일 수량으로 표현할 수 없어 원본 집계를 유지한다.
+
+약 1초가 걸린 인기 상품 조회를 재현하면서 일반 계획에서 자기 예약 탐색이 2,500만 회의 필터 비교를 유발하는 경로를 확인했다. 최초 측정 당시 함수 내부 계획은 남아 있지 않다. V4는 자기 예약 조회를 비상관 서브쿼리로 분리한다. 업무 인덱스 C, 100만 건 집중 분포의 일반 계획에서 신규 보호량 조회 중앙값은 1,060.89 → 76.41ms, 중간 순위 복구는 1,150.03 → 80.24ms였다. 단일 연결 SQL 측정이며 전체 주문 처리량을 나타내지 않는다.
+
+[인덱스·저장 합계 비교](docs/benchmarks/database-optimization/README.md) · [내부 계획 진단](docs/benchmarks/database-optimization/diagnosis/README.md) · [V3·V4 업무 함수 비교와 재현 방법](docs/benchmarks/database-optimization/protection-v4/README.md)
 
 ## 구현 순서와 검증 계획
 

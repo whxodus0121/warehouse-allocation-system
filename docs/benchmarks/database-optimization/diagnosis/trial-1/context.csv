@@ -1,0 +1,11 @@
+phase,plan_cache_mode,jit,stats_target,estimated_shortfall,autoanalyze,autovacuum,prepared_generic,prepared_custom
+r1O,auto,on,100,9400,0,0,0,0
+r1A,auto,on,100,9400,0,0,0,0
+r1C,auto,on,100,9400,0,0,0,0
+r2A,auto,on,100,9400,0,0,0,0
+r2C,auto,on,100,9400,0,0,0,0
+r2O,auto,on,100,9400,0,0,0,0
+r3C,auto,on,100,9400,0,0,0,0
+r3O,auto,on,100,9400,0,0,0,0
+r3A,auto,on,100,9400,0,0,0,0
+jdbc_call,auto,on,100,9400,0,0,3,5
