@@ -1,5 +1,12 @@
 server:
   address: 127.0.0.1
+  servlet:
+    session:
+      timeout: 30m
+      tracking-modes: cookie
+      cookie:
+        http-only: true
+        same-site: lax
 
 spring:
   flyway:

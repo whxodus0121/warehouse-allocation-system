@@ -45,6 +45,13 @@ class WarehouseApplicationTests {
 
         try (HttpClient client = HttpClient.newHttpClient()) {
             assertEquals(401, client.send(request, HttpResponse.BodyHandlers.ofString()).statusCode());
+            var csrf = HttpRequest.newBuilder(request.uri().resolve("/csrf")).GET().build();
+            assertEquals(401, client.send(csrf, HttpResponse.BodyHandlers.ofString()).statusCode());
+            for (String action : new String[]{"login", "logout"}) {
+                var command = HttpRequest.newBuilder(request.uri().resolve("/api/v1/auth/" + action))
+                        .POST(HttpRequest.BodyPublishers.noBody()).build();
+                assertEquals(403, client.send(command, HttpResponse.BodyHandlers.ofString()).statusCode());
+            }
         }
     }
 }

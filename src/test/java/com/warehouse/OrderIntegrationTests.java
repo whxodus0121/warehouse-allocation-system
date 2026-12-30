@@ -1,11 +1,9 @@
 package com.warehouse;
 
-import java.net.CookieManager;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
@@ -13,12 +11,12 @@ import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.ZoneId;
 import java.util.ArrayList;
-import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.sql.DataSource;
 
@@ -39,6 +37,7 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Import;
 import org.springframework.context.annotation.Primary;
 import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
@@ -74,8 +73,8 @@ class OrderIntegrationTests {
     private long product;
     private long warehouse;
     private long inventory;
-    private String csrfHeader;
-    private String csrfToken;
+    private TestSession customer;
+    @Autowired private CountingEncoder encoder;
 
     @DynamicPropertySource
     static void credentials(DynamicPropertyRegistry registry) {
@@ -91,14 +90,9 @@ class OrderIntegrationTests {
         product = product("ACTIVE");
         warehouse = warehouse(region, "PRIMARY", 10, 100, DAY);
         inventory = stock(warehouse, product, 30);
-        client = HttpClient.newBuilder().cookieHandler(new CookieManager())
-                .connectTimeout(Duration.ofSeconds(5)).build();
-        var csrf = client.send(HttpRequest.newBuilder(uri("/csrf")).header("Authorization", customer()).GET().build(),
-                HttpResponse.BodyHandlers.ofString());
-        assertThat(csrf.statusCode()).isEqualTo(200);
-        var token = json.readTree(csrf.body());
-        csrfHeader = token.path("headerName").asString();
-        csrfToken = token.path("token").asString();
+        client = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
+        encoder.checks.set(0);
+        customer = TestSession.login(client, port, "customer001", CUSTOMER_PASSWORD);
     }
 
     @AfterEach
@@ -109,7 +103,7 @@ class OrderIntegrationTests {
     @Test
     void createsPendingOrderAndPersistsSnapshotsAndExactExpiry() throws Exception {
         String key = key();
-        var response = post(key, request(product, 4), customer(), true);
+        var response = post(key, request(product, 4), customer, true);
         assertThat(response.statusCode()).isEqualTo(201);
         var body = json.readTree(response.body());
         long orderId = body.path("orderId").asLong();
@@ -141,7 +135,7 @@ class OrderIntegrationTests {
                 """).param(orderId).query(Long.class).single()).isEqualTo(1);
         assertThat(jdbc.sql("SELECT allocated_capacity FROM warehouse_capacities WHERE warehouse_id=?")
                 .param(warehouse).query(Integer.class).single()).isZero();
-        var replay = post(key, request(product, 4), customer(), true);
+        var replay = post(key, request(product, 4), customer, true);
         assertThat(replay.body()).isEqualTo(response.body());
     }
 
@@ -156,7 +150,7 @@ class OrderIntegrationTests {
         long outsideStock = stock(outside, second, 100);
         var request = new CreateOrderRequest(addressId, List.of(new CreateOrderRequest.Item(product, 4),
                 new CreateOrderRequest.Item(second, 4)), TODAY);
-        var body = created(post(key(), request, customer(), true));
+        var body = created(post(key(), request, customer, true));
         assertThat(body.path("paymentAvailable").asBoolean()).isTrue();
         assertThat(reserved(inventory)).isEqualTo(4);
         assertThat(reserved(secondStock)).isEqualTo(1);
@@ -176,7 +170,7 @@ class OrderIntegrationTests {
         long incheonApple = stock(incheon, product, 15);
         var items = List.of(new CreateOrderRequest.Item(product, 10), new CreateOrderRequest.Item(banana, 5));
         var key = key();
-        var first = post(key, new CreateOrderRequest(addressId, items, TODAY), customer(), true);
+        var first = post(key, new CreateOrderRequest(addressId, items, TODAY), customer, true);
         var body = created(first);
         assertThat(body.path("paymentAvailable").asBoolean()).isTrue();
         assertThat(body.path("items").get(0).path("reservedQuantity").asInt()).isEqualTo(10);
@@ -184,7 +178,7 @@ class OrderIntegrationTests {
         assertThat(reserved(inventory)).isEqualTo(5);
         assertThat(reserved(bananaStock)).isEqualTo(5);
         assertThat(reserved(incheonApple)).isEqualTo(5);
-        var replay = post(key, new CreateOrderRequest(addressId, items.reversed(), TODAY), customer(), true);
+        var replay = post(key, new CreateOrderRequest(addressId, items.reversed(), TODAY), customer, true);
         assertThat(replay.statusCode()).isEqualTo(201);
         assertThat(replay.body()).isEqualTo(first.body());
         assertThat(orderCount()).isOne();
@@ -198,14 +192,14 @@ class OrderIntegrationTests {
         jdbc.sql("UPDATE warehouse_delivery_regions SET distance_km=40 WHERE warehouse_id=?").param(warehouse).update();
         long cheaper = warehouse(region, "PRIMARY", 15, 100, DAY.plusDays(1));
         long cheaperStock = stock(cheaper, product, 30);
-        var implicit = created(post(key(), request(product, 2), customer(), true));
+        var implicit = created(post(key(), request(product, 2), customer, true));
         assertThat(Instant.parse(implicit.path("deliveryDeadline").asString())).isEqualTo(TOMORROW);
         assertItem(implicit, 2, 2, 0);
         assertThat(reserved(cheaperStock)).isEqualTo(2);
         assertThat(reserved(inventory)).isZero();
 
         var explicit = created(post(key(), new CreateOrderRequest(addressId,
-                List.of(new CreateOrderRequest.Item(product, 2)), TODAY), customer(), true));
+                List.of(new CreateOrderRequest.Item(product, 2)), TODAY), customer, true));
         assertThat(Instant.parse(explicit.path("deliveryDeadline").asString())).isEqualTo(TODAY);
         assertItem(explicit, 2, 2, 0);
         assertThat(reserved(inventory)).isEqualTo(2);
@@ -217,7 +211,7 @@ class OrderIntegrationTests {
     void implicitEqualCostPlansPreferTodayOverHttp() throws Exception {
         long tomorrowCenter = warehouse(region, "PRIMARY", 10, 100, DAY.plusDays(1));
         long tomorrowStock = stock(tomorrowCenter, product, 30);
-        var body = created(post(key(), request(product, 1), customer(), true));
+        var body = created(post(key(), request(product, 1), customer, true));
         assertThat(Instant.parse(body.path("deliveryDeadline").asString())).isEqualTo(TODAY);
         assertThat(reserved(inventory)).isOne();
         assertThat(reserved(tomorrowStock)).isZero();
@@ -243,7 +237,7 @@ class OrderIntegrationTests {
             }
             var request = new CreateOrderRequest(addressId, List.of(new CreateOrderRequest.Item(product, 2)), explicit ? TODAY : null);
             String requestKey = key();
-            var future = executor.submit(() -> post(requestKey, request, customer(), true));
+            var future = executor.submit(() -> post(requestKey, request, customer, true));
             try {
                 long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
                 boolean waiting = false;
@@ -275,7 +269,7 @@ class OrderIntegrationTests {
             assertThat(held(tomorrowStock)).isEqualTo(explicit ? 0 : 2);
             assertThat(orderCount()).isOne();
             assertThat(keyCount(requestKey)).isOne();
-            var replay = post(requestKey, request, customer(), true);
+            var replay = post(requestKey, request, customer, true);
             assertThat(replay.statusCode()).isEqualTo(201);
             assertThat(replay.body()).isEqualTo(response.body());
             assertThat(replay.headers().firstValue("Location")).isEqualTo(response.headers().firstValue("Location"));
@@ -288,7 +282,7 @@ class OrderIntegrationTests {
     void automaticDeadlineAndOriginalResponseReplayEvenAfterActualExpiration() throws Exception {
         String requestKey = key();
         var request = request(product, 2);
-        var first = post(requestKey, request, customer(), true);
+        var first = post(requestKey, request, customer, true);
         var body = created(first);
         long orderId = body.path("orderId").asLong();
         assertThat(reserved(inventory)).isEqualTo(2);
@@ -300,7 +294,7 @@ class OrderIntegrationTests {
         assertThat(expiration.expire(orderId)).isTrue();
         assertThat(reserved(inventory)).isZero();
         assertThat(held(inventory)).isZero();
-        var replay = post(requestKey, request, customer(), true);
+        var replay = post(requestKey, request, customer, true);
         assertThat(replay.statusCode()).isEqualTo(201);
         assertThat(replay.body()).isEqualTo(first.body());
         assertThat(replay.headers().firstValue("Location")).isEqualTo(first.headers().firstValue("Location"));
@@ -315,10 +309,10 @@ class OrderIntegrationTests {
 
     @Test
     void partialAndZeroAvailabilityAreNormalResults() throws Exception {
-        var partial = created(post(key(), request(product, 35), customer(), true));
+        var partial = created(post(key(), request(product, 35), customer, true));
         assertItem(partial, 35, 30, 5);
         assertThat(partial.path("paymentAvailable").asBoolean()).isFalse();
-        var none = created(post(key(), request(product, 2), customer(), true));
+        var none = created(post(key(), request(product, 2), customer, true));
         assertItem(none, 2, 0, 2);
         assertThat(none.path("paymentAvailable").asBoolean()).isFalse();
         assertThat(reserved(inventory)).isEqualTo(30);
@@ -335,10 +329,10 @@ class OrderIntegrationTests {
                 VALUES (?,?,100)
                 """).params(warehouse, DAY.plusDays(1)).update();
         var explicit = created(post(key(), new CreateOrderRequest(addressId,
-                List.of(new CreateOrderRequest.Item(product, 1)), TODAY), customer(), true));
+                List.of(new CreateOrderRequest.Item(product, 1)), TODAY), customer, true));
         assertItem(explicit, 1, 0, 1);
         assertThat(Instant.parse(explicit.path("deliveryDeadline").asString())).isEqualTo(TODAY);
-        var implicit = created(post(key(), request(product, 1), customer(), true));
+        var implicit = created(post(key(), request(product, 1), customer, true));
         assertItem(implicit, 1, 1, 0);
         assertThat(Instant.parse(implicit.path("deliveryDeadline").asString())).isEqualTo(TOMORROW);
     }
@@ -348,15 +342,15 @@ class OrderIntegrationTests {
         long inactive = product("INACTIVE");
         long foreignAddress = address(2);
         String invalidKey = key();
-        assertError(post(invalidKey, request(inactive, 1), customer(), true), 400, "INVALID_REQUEST");
-        assertError(post(key(), request(product, 0), customer(), true), 400, "INVALID_REQUEST");
+        assertError(post(invalidKey, request(inactive, 1), customer, true), 400, "INVALID_REQUEST");
+        assertError(post(key(), request(product, 0), customer, true), 400, "INVALID_REQUEST");
         assertError(post(key(), new CreateOrderRequest(addressId, List.of(new CreateOrderRequest.Item(product, 1),
-                new CreateOrderRequest.Item(product, 2)), null), customer(), true), 400, "INVALID_REQUEST");
+                new CreateOrderRequest.Item(product, 2)), null), customer, true), 400, "INVALID_REQUEST");
         assertError(post(key(), new CreateOrderRequest(foreignAddress, List.of(new CreateOrderRequest.Item(product, 1)), null),
-                customer(), true), 404, "RESOURCE_NOT_FOUND");
-        assertError(post(null, request(product, 1), customer(), true), 400, "INVALID_REQUEST");
+                customer, true), 404, "RESOURCE_NOT_FOUND");
+        assertError(post(null, request(product, 1), customer, true), 400, "INVALID_REQUEST");
         var decimal = HttpRequest.newBuilder(uri("/api/v1/orders")).header("Content-Type", "application/json")
-                .header("Idempotency-Key", key()).header("Authorization", customer()).header(csrfHeader, csrfToken)
+                .header("Idempotency-Key", key()).header("Cookie", customer.cookie).header(customer.header, customer.token)
                 .POST(HttpRequest.BodyPublishers.ofString("""
                         {"addressId":%d,"items":[{"productId":%d,"quantity":1.9}]}
                         """.formatted(addressId, product))).build();
@@ -369,8 +363,8 @@ class OrderIntegrationTests {
     @Test
     void rejectsMissingAuthenticationWrongRoleAndCsrf() throws Exception {
         assertError(post(key(), request(product, 1), null, true), 401, "UNAUTHENTICATED");
-        assertError(post(key(), request(product, 1), basic("operator", OPERATOR_PASSWORD), true), 403, "FORBIDDEN");
-        assertError(post(key(), request(product, 1), customer(), false), 403, "FORBIDDEN");
+        assertError(post(key(), request(product, 1), TestSession.login(client, port, "operator", OPERATOR_PASSWORD), true), 403, "FORBIDDEN");
+        assertError(post(key(), request(product, 1), customer, false), 403, "FORBIDDEN");
         assertThat(orderCount()).isZero();
     }
 
@@ -383,13 +377,13 @@ class OrderIntegrationTests {
                 new CreateOrderRequest.Item(second, 3)), TODAY);
         var reordered = new CreateOrderRequest(addressId, List.of(new CreateOrderRequest.Item(second, 3),
                 new CreateOrderRequest.Item(product, 2)), TODAY);
-        var first = post(key, original, customer(), true);
+        var first = post(key, original, customer, true);
         assertThat(first.statusCode()).isEqualTo(201);
-        var replay = post(key, reordered, customer(), true);
+        var replay = post(key, reordered, customer, true);
         assertThat(replay.statusCode()).isEqualTo(201);
         assertThat(replay.body()).isEqualTo(first.body());
         assertThat(replay.headers().firstValue("Location")).isEqualTo(first.headers().firstValue("Location"));
-        assertError(post(key, request(product, 3), customer(), true), 409, "IDEMPOTENCY_KEY_CONFLICT");
+        assertError(post(key, request(product, 3), customer, true), 409, "IDEMPOTENCY_KEY_CONFLICT");
         assertThat(orderCount()).isOne();
         assertThat(keyCount(key)).isOne();
         assertThat(reserved(inventory)).isEqualTo(2);
@@ -505,7 +499,7 @@ class OrderIntegrationTests {
                 """.formatted(secondStock)).update();
         jdbc.sql("CREATE TRIGGER test_deadlock_once BEFORE INSERT ON reservations FOR EACH ROW EXECUTE FUNCTION test_deadlock_once()").update();
         try {
-            var body = created(post(key, request, customer(), true));
+            var body = created(post(key, request, customer, true));
             assertThat(body.path("paymentAvailable").asBoolean()).isTrue();
             assertThat(jdbc.sql("SELECT last_value FROM test_deadlock_probe").query(Long.class).single()).isEqualTo(2);
             assertThat(orderCount()).isOne();
@@ -544,7 +538,7 @@ class OrderIntegrationTests {
                 """.formatted(secondStock, inventory)).update();
         jdbc.sql("CREATE TRIGGER test_order_failure BEFORE INSERT ON reservations FOR EACH ROW EXECUTE FUNCTION test_order_failure()").update();
         try {
-            assertError(post(key, request, customer(), true), 500, "INTERNAL_ERROR");
+            assertError(post(key, request, customer, true), 500, "INTERNAL_ERROR");
             assertThat(jdbc.sql("SELECT is_called FROM test_order_failure_probe").query(Boolean.class).single()).isTrue();
             assertThat(orderCount()).isZero();
             assertThat(keyCount(key)).isZero();
@@ -557,7 +551,7 @@ class OrderIntegrationTests {
             jdbc.sql("DROP FUNCTION test_order_failure()").update();
             jdbc.sql("DROP SEQUENCE test_order_failure_probe").update();
         }
-        assertThat(post(key, request, customer(), true).statusCode()).isEqualTo(201);
+        assertThat(post(key, request, customer, true).statusCode()).isEqualTo(201);
         assertThat(orderCount()).isOne();
         assertThat(held(inventory)).isEqualTo(2);
         assertThat(held(secondStock)).isEqualTo(3);
@@ -574,7 +568,7 @@ class OrderIntegrationTests {
                 """.formatted(inventory)).update();
         jdbc.sql("CREATE TRIGGER test_skip_inventory BEFORE UPDATE ON inventory FOR EACH ROW EXECUTE FUNCTION test_skip_inventory()").update();
         try {
-            var body = created(post(key(), request(product, 2), customer(), true));
+            var body = created(post(key(), request(product, 2), customer, true));
             assertItem(body, 2, 0, 2);
             assertThat(reserved(inventory)).isZero();
             assertThat(held(inventory)).isZero();
@@ -589,13 +583,13 @@ class OrderIntegrationTests {
     void paymentUsesOrderSnapshotsAndReplaysWithoutLocationOrDuplicateShipment() throws Exception {
         useDatabaseTimeForPayments();
         String key = key();
-        long orderId = created(post(key, request(product, 4), customer(), true)).path("orderId").asLong();
-        long otherId = created(post(key(), request(product, 2), customer(), true)).path("orderId").asLong();
+        long orderId = created(post(key, request(product, 4), customer, true)).path("orderId").asLong();
+        long otherId = created(post(key(), request(product, 2), customer, true)).path("orderId").asLong();
         jdbc.sql("UPDATE products SET unit_price = 99 WHERE id=?").param(product).update();
         jdbc.sql("UPDATE customer_addresses SET region_code='NO_ROUTE' WHERE id=?").param(addressId).update();
 
         // The same key is valid for order creation and payment because the operations differ.
-        var first = pay(orderId, key, customer(), true);
+        var first = pay(orderId, key, customer, true);
         assertThat(first.statusCode()).as(first.body()).isEqualTo(200);
         assertThat(first.headers().firstValue("Location")).isEmpty();
         var body = json.readTree(first.body());
@@ -604,11 +598,11 @@ class OrderIntegrationTests {
         assertThat(body.path("amount").asDouble()).isEqualTo(50.0);
         assertThat(body.path("shipmentIds").size()).isOne();
 
-        var replay = pay(orderId, key, customer(), true);
+        var replay = pay(orderId, key, customer, true);
         assertThat(replay.statusCode()).isEqualTo(200);
         assertThat(replay.headers().firstValue("Location")).isEmpty();
         assertThat(replay.body()).isEqualTo(first.body());
-        assertError(pay(otherId, key, customer(), true), 409, "IDEMPOTENCY_KEY_CONFLICT");
+        assertError(pay(otherId, key, customer, true), 409, "IDEMPOTENCY_KEY_CONFLICT");
         assertThat(keyCount(key)).isEqualTo(2);
         assertThat(jdbc.sql("SELECT id FROM shipments WHERE order_id=? AND status='READY'")
                 .param(orderId).query(Long.class).single()).isEqualTo(body.path("shipmentIds").get(0).asLong());
@@ -622,7 +616,7 @@ class OrderIntegrationTests {
     void paymentRejectsNineAvailableAcrossTwoSubstitutesForTenHeldWithoutChangingOrder() throws Exception {
         useDatabaseTimeForPayments();
         String creationKey = key();
-        var order = created(post(creationKey, request(product, 10), customer(), true));
+        var order = created(post(creationKey, request(product, 10), customer, true));
         assertItem(order, 10, 10, 0);
         long orderId = order.path("orderId").asLong();
         var day = Instant.parse(order.path("deliveryDeadline").asString()).atZone(ZoneId.of("Asia/Seoul")).toLocalDate();
@@ -640,7 +634,7 @@ class OrderIntegrationTests {
         var before = jdbc.sql(snapshot).param(orderId).query().singleRow();
         String paymentKey = key();
 
-        assertError(pay(orderId, paymentKey, customer(), true), 409, "CAPACITY_UNAVAILABLE");
+        assertError(pay(orderId, paymentKey, customer, true), 409, "CAPACITY_UNAVAILABLE");
 
         assertThat(jdbc.sql(snapshot).param(orderId).query().singleRow()).isEqualTo(before);
         assertThat(held(inventory)).isEqualTo(10);
@@ -657,16 +651,16 @@ class OrderIntegrationTests {
     @Test
     void paymentRequiresOwnerCustomerCsrfAndKeyAndRejectsClientSuppliedDetails() throws Exception {
         useDatabaseTimeForPayments();
-        long orderId = created(post(key(), request(product, 1), customer(), true)).path("orderId").asLong();
+        long orderId = created(post(key(), request(product, 1), customer, true)).path("orderId").asLong();
         String key = key();
         assertError(pay(orderId, key, null, true), 401, "UNAUTHENTICATED");
-        assertError(pay(orderId, key, basic("operator", OPERATOR_PASSWORD), true), 403, "FORBIDDEN");
-        assertError(pay(orderId, key, customer(), false), 403, "FORBIDDEN");
-        assertError(pay(orderId, key, basic("customer002", CUSTOMER_PASSWORD), true), 404, "RESOURCE_NOT_FOUND");
-        assertError(pay(orderId, null, customer(), true), 400, "INVALID_REQUEST");
+        assertError(pay(orderId, key, TestSession.login(client, port, "operator", OPERATOR_PASSWORD), true), 403, "FORBIDDEN");
+        assertError(pay(orderId, key, customer, false), 403, "FORBIDDEN");
+        assertError(pay(orderId, key, TestSession.login(client, port, "customer002", CUSTOMER_PASSWORD), true), 404, "RESOURCE_NOT_FOUND");
+        assertError(pay(orderId, null, customer, true), 400, "INVALID_REQUEST");
         var forged = HttpRequest.newBuilder(uri("/api/v1/orders/" + orderId + "/payments"))
                 .header("Content-Type", "application/json").header("Idempotency-Key", key)
-                .header("Authorization", customer()).header(csrfHeader, csrfToken)
+                .header("Cookie", customer.cookie).header(customer.header, customer.token)
                 .POST(HttpRequest.BodyPublishers.ofString("{\"customerId\":2,\"amount\":1}")).build();
         assertError(client.send(forged, HttpResponse.BodyHandlers.ofString()), 400, "INVALID_REQUEST");
         assertThat(keyCount(key)).isZero();
@@ -682,28 +676,28 @@ class OrderIntegrationTests {
     @Test
     void ownerCanCancelAndOnlyOperatorCanDispatchAndDeliverWithCsrfAndIdempotency() throws Exception {
         useDatabaseTimeForPayments();
-        long orderId = created(post(key(), request(product, 4), customer(), true)).path("orderId").asLong();
+        long orderId = created(post(key(), request(product, 4), customer, true)).path("orderId").asLong();
         long itemId = jdbc.sql("SELECT id FROM order_items WHERE order_id=?").param(orderId).query(Long.class).single();
         String path = "/api/v1/orders/" + orderId + "/cancellations";
         String item = "{\"orderItemId\":" + itemId + ",\"quantity\":1}";
         String body = "{\"items\":[" + item + "]}";
-        String operator = basic("operator", OPERATOR_PASSWORD);
+        TestSession operator = TestSession.login(client, port, "operator", OPERATOR_PASSWORD);
         String key = key();
         assertError(command(path, body, key, null, true), 401, "UNAUTHENTICATED");
         assertError(command(path, body, key, operator, true), 403, "FORBIDDEN");
-        assertError(command(path, body, key, customer(), false), 403, "FORBIDDEN");
-        assertError(command(path, body, key, basic("customer002", CUSTOMER_PASSWORD), true), 404, "RESOURCE_NOT_FOUND");
-        assertError(command(path, body, null, customer(), true), 400, "INVALID_REQUEST");
+        assertError(command(path, body, key, customer, false), 403, "FORBIDDEN");
+        assertError(command(path, body, key, TestSession.login(client, port, "customer002", CUSTOMER_PASSWORD), true), 404, "RESOURCE_NOT_FOUND");
+        assertError(command(path, body, null, customer, true), 400, "INVALID_REQUEST");
         for (var invalid : List.of("{}", "{\"items\":[" + item + "," + item + "]}",
                 body.replace("\"quantity\":1", "\"quantity\":0"))) {
-            assertError(command(path, invalid, key, customer(), true), 400, "INVALID_REQUEST");
+            assertError(command(path, invalid, key, customer, true), 400, "INVALID_REQUEST");
         }
-        var cancelled = command(path, body, key, customer(), true);
+        var cancelled = command(path, body, key, customer, true);
         assertThat(cancelled.statusCode()).as(cancelled.body()).isEqualTo(200);
-        assertThat(command(path, body, key, customer(), true).body()).isEqualTo(cancelled.body());
-        assertError(command(path, body.replace("\"quantity\":1", "\"quantity\":2"), key, customer(), true),
+        assertThat(command(path, body, key, customer, true).body()).isEqualTo(cancelled.body());
+        assertError(command(path, body.replace("\"quantity\":1", "\"quantity\":2"), key, customer, true),
                 409, "IDEMPOTENCY_KEY_CONFLICT");
-        assertThat(pay(orderId, key, customer(), true).statusCode()).isEqualTo(200);
+        assertThat(pay(orderId, key, customer, true).statusCode()).isEqualTo(200);
         long shipment = jdbc.sql("SELECT id FROM shipments WHERE order_id=?").param(orderId).query(Long.class).single();
         for (int offset : List.of(1, -1)) {
             DispatchTestData.schedule(jdbc, warehouse, offset);
@@ -714,7 +708,7 @@ class OrderIntegrationTests {
         for (String action : List.of("dispatch", "deliver")) {
             String endpoint = "/api/v1/shipments/" + shipment + "/" + action;
             assertError(command(endpoint, null, key, null, true), 401, "UNAUTHENTICATED");
-            assertError(command(endpoint, null, key, customer(), true), 403, "FORBIDDEN");
+            assertError(command(endpoint, null, key, customer, true), 403, "FORBIDDEN");
             assertError(command(endpoint, null, key, operator, false), 403, "FORBIDDEN");
             assertError(command(endpoint, null, null, operator, true), 400, "INVALID_REQUEST");
             assertError(command(endpoint, "{}", key, operator, true), 400, "INVALID_REQUEST");
@@ -729,13 +723,13 @@ class OrderIntegrationTests {
         assertThat(reserved(inventory)).isZero();
     }
 
-    private HttpResponse<String> command(String path, String body, String key, String auth, boolean csrf) throws Exception {
+    private HttpResponse<String> command(String path, String body, String key, TestSession auth, boolean csrf) throws Exception {
         var builder = HttpRequest.newBuilder(uri(path)).timeout(Duration.ofSeconds(15))
                 .header("Content-Type", "application/json")
                 .POST(body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body));
         if (key != null) builder.header("Idempotency-Key", key);
-        if (auth != null) builder.header("Authorization", auth);
-        if (csrf) builder.header(csrfHeader, csrfToken);
+        if (auth == null) auth = new TestSession(client, port);
+        auth.apply(builder, csrf);
         return client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
     }
 
@@ -747,12 +741,12 @@ class OrderIntegrationTests {
                 .params(tomorrow, warehouse).update();
     }
 
-    private HttpResponse<String> pay(long orderId, String key, String auth, boolean csrf) throws Exception {
+    private HttpResponse<String> pay(long orderId, String key, TestSession auth, boolean csrf) throws Exception {
         var builder = HttpRequest.newBuilder(uri("/api/v1/orders/" + orderId + "/payments"))
                 .timeout(Duration.ofSeconds(30)).POST(HttpRequest.BodyPublishers.noBody());
         if (key != null) builder.header("Idempotency-Key", key);
-        if (auth != null) builder.header("Authorization", auth);
-        if (csrf) builder.header(csrfHeader, csrfToken);
+        if (auth == null) auth = new TestSession(client, port);
+        auth.apply(builder, csrf);
         return client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
     }
 
@@ -829,25 +823,47 @@ class OrderIntegrationTests {
         assertThat(body.path("requestId").asString()).isNotBlank();
     }
 
-    private HttpResponse<String> post(String key, CreateOrderRequest request, String auth, boolean csrf) throws Exception {
+    private HttpResponse<String> post(String key, CreateOrderRequest request, TestSession auth, boolean csrf) throws Exception {
         var builder = HttpRequest.newBuilder(uri("/api/v1/orders"))
                 .timeout(Duration.ofSeconds(30)).header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(request)));
         if (key != null) builder.header("Idempotency-Key", key);
-        if (auth != null) builder.header("Authorization", auth);
-        if (csrf) builder.header(csrfHeader, csrfToken);
+        if (auth == null) auth = new TestSession(client, port);
+        auth.apply(builder, csrf);
         return client.send(builder.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     private URI uri(String path) { return URI.create("http://127.0.0.1:" + port + path); }
     private static String key() { return UUID.randomUUID().toString(); }
-    private static String customer() { return basic("customer001", CUSTOMER_PASSWORD); }
-    private static String basic(String name, String password) {
-        return "Basic " + Base64.getEncoder().encodeToString((name + ":" + password).getBytes(StandardCharsets.UTF_8));
+
+    @Test
+    void repeatedOrdersReuseLoginWithoutRecheckingPassword() throws Exception {
+        for (int i = 0; i < 3; i++) {
+            assertThat(post(key(), request(product, 1), customer, true).statusCode()).isEqualTo(201);
+        }
+        assertThat(encoder.checks.get()).isOne();
+    }
+
+    static class CountingEncoder implements PasswordEncoder {
+        final AtomicInteger checks = new AtomicInteger();
+        private final PasswordEncoder delegate;
+
+        CountingEncoder(PasswordEncoder delegate) { this.delegate = delegate; }
+
+        @Override public String encode(CharSequence raw) { return delegate.encode(raw); }
+
+        @Override
+        public boolean matches(CharSequence raw, String encoded) {
+            checks.incrementAndGet();
+            return delegate.matches(raw, encoded);
+        }
     }
 
     @TestConfiguration(proxyBeanMethods = false)
     static class Config {
+        @Bean @Primary
+        CountingEncoder countingEncoder(PasswordEncoder passwordEncoder) { return new CountingEncoder(passwordEncoder); }
+
         @Bean @ServiceConnection
         PostgreSQLContainer postgres() {
             return new PostgreSQLContainer("postgres:18.7").withDatabaseName("warehouse_dev");

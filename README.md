@@ -4,7 +4,13 @@
 
 **현재 상태 · 주문·예약·만료·모의 결제·입고·재할당·미출고 취소·분할 출고·배송 완료 구현**
 
-핵심 13개 테이블과 재할당 작업 테이블, 저장소, 개발 데이터, HTTP Basic 인증 기반, 주문 생성과 실물·입고 예정 재고의 임시 예약을 구현했다. 부분 확보·전량 미확보, 멱등 응답 및 미결제 주문의 출처별 예약 반환을 지원한다. 모의 결제에서 출고 용량을 확보하고 필요한 수량만 재할당한 뒤 배송을 준비한다.
+핵심 13개 테이블과 재할당 작업 테이블, 저장소, 개발 데이터, 서버 메모리 세션 인증 기반, 주문 생성과 실물·입고 예정 재고의 임시 예약을 구현했다. 부분 확보·전량 미확보, 멱등 응답 및 미결제 주문의 출처별 예약 반환을 지원한다. 모의 결제에서 출고 용량을 확보하고 필요한 수량만 재할당한 뒤 배송을 준비한다.
+
+## 주문 생성 API에서 확인한 병목
+
+[1차 HTTP 부하 실험](docs/benchmarks/order-api-load/README.md)에서 주문마다 BCrypt 검증이 반복됐다. [2차 진단](docs/benchmarks/order-api-load/diagnosis/README.md)에서 실제 인증과 목표 125 RPS를 유지하며 풀을 10개에서 20개로 늘렸지만 완료 처리량은 112.6 → 110.2건/초였다. 풀 설정은 유지했다.
+
+[인증 비교](docs/benchmarks/order-api-load/session-auth/README.md)에서는 서버 메모리 세션으로 로그인 결과를 재사용했다. 목표 125 RPS에서 주문 P95는 **1,094.55 → 27.88ms**, 측정 구간 내 완료는 86.1 → 124.9건/초였다. Basic은 8,076건 전부에서 BCrypt를 호출했다. 로그인 완료 후 세션 주문 11,253건에서는 호출이 없었고 고객 존재 여부는 계속 조회했다. 로그인 집중 시 비용이 남고 서버 재시작 시 세션을 잃는다.
 
 ## 로컬 실행
 
@@ -30,16 +36,23 @@ docker compose up -d --wait db
 고객 계정은 `customer001`~`customer100`이고, 고객 ID 1~100에 각각 매핑된다. 운영자 계정은 `operator`이며 고객 ID가 없다.
 
 ```powershell
+$base = 'http://127.0.0.1:8080'
 $credential = Get-Credential -UserName customer001 -Message "개발 고객 계정"
-Invoke-RestMethod -Uri http://127.0.0.1:8080/api/v1/auth/me `
-    -Authentication Basic -Credential $credential -AllowUnencryptedAuthentication
-$csrf = Invoke-RestMethod -Uri http://127.0.0.1:8080/csrf `
-    -Authentication Basic -Credential $credential -AllowUnencryptedAuthentication -SessionVariable authSession
+$guest = Invoke-RestMethod "$base/csrf" -SessionVariable authSession
+Invoke-RestMethod "$base/api/v1/auth/login" -Method Post -WebSession $authSession `
+    -Headers @{ $guest.headerName = $guest.token } -ContentType 'application/x-www-form-urlencoded' `
+    -Body @{ username = $credential.UserName; password = $credential.GetNetworkCredential().Password }
+$csrf = Invoke-RestMethod "$base/csrf" -WebSession $authSession
+Invoke-RestMethod "$base/api/v1/auth/me" -WebSession $authSession
 ```
 
-인증 정보는 인증 객체에서 고객 ID로 해석한다. 주문 생성 요청에는 Basic 인증과 함께 위 세션(`-WebSession $authSession`) 및 `$csrf.headerName`에 해당하는 헤더의 토큰 값 `$csrf.token`을 전달한다. 고객은 주문·배송지 경로, 운영자는 입고·출고·검수·복구 경로에 접근할 수 있다. 주문 생성 시 배송지 소유권을, 결제 시 주문 소유권을 확인한다. 다른 업무 API의 소유권 확인은 후속 구현이다.
+로그인 전후에 각각 `GET /csrf`를 호출한다. 로그인 성공 시 세션 ID가 바뀌며 로그인 전 토큰은 더 이상 사용할 수 없다. 이후 변경 요청에는 같은 세션(`-WebSession $authSession`)과 새 토큰을 사용한다. 주문·배송지는 CUSTOMER, 입고·출고는 OPERATOR 권한이 필요하다. 주문 생성 시 배송지 소유권을, 결제·취소 시 주문 소유권을 확인한다.
 
-HTTP Basic과 공유 개발 비밀번호는 로컬 테스트 전용이다. `local` 프로필은 기본적으로 루프백 주소에서 실행된다. 기본 프로필에서는 개발 계정과 인증 확인 API가 비활성화되고 health 외 보호 경로는 차단된다. 운영 DB와 개발 DB를 분리한다.
+아래 주문 실험까지 **마친 뒤** `Invoke-RestMethod "$base/api/v1/auth/logout" -Method Post -WebSession $authSession -Headers @{ $csrf.headerName = $csrf.token }`으로 종료한다. 다음 로그인은 익명 토큰 발급부터 다시 시작한다. 비활성 세션은 30분 뒤 만료되며, 주문 결제 기한은 주문 생성 후 10분으로 유지된다.
+
+[세션 인증과 주문 API 재측정](docs/benchmarks/order-api-load/session-auth/README.md)에서 Basic 기준선, 로그인 포함 여부와 단일 서버 제약을 비교한다.
+
+서버 메모리 세션과 공유 비밀번호는 로컬 테스트 전용이다. HTTP Basic은 비활성화했다. `local` 프로필은 기본적으로 루프백 주소에서 실행된다. 기본 프로필에서는 개발 계정과 인증 확인 API가 비활성화되고 health 외 보호 경로는 차단된다. 운영 DB와 개발 DB를 분리한다.
 
 ### 주문 생성 요청
 
@@ -52,7 +65,6 @@ $headers[$csrf.headerName] = $csrf.token
 $body = @{ addressId = 1; items = @(@{ productId = 1; quantity = 2 }) } | ConvertTo-Json -Depth 4
 
 $response = Invoke-WebRequest -Uri http://127.0.0.1:8080/api/v1/orders `
-    -Authentication Basic -Credential $credential -AllowUnencryptedAuthentication `
     -WebSession $authSession -Headers $headers -ContentType 'application/json' `
     -Method Post -Body $body
 $response.StatusCode
@@ -75,7 +87,7 @@ $order = $response.Content | ConvertFrom-Json
 $payHeaders = @{ 'Idempotency-Key' = [Guid]::NewGuid().ToString('N') }
 $payHeaders[$csrf.headerName] = $csrf.token
 Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/v1/orders/$($order.orderId)/payments" `
-    -Method Post -Authentication Basic -Credential $credential -AllowUnencryptedAuthentication `
+    -Method Post `
     -WebSession $authSession -Headers $payHeaders
 ```
 
@@ -98,7 +110,7 @@ HTTP 200 응답 예시
 
 ### 취소와 배송 처리
 
-세 경로 모두 POST 요청에 기존 HTTP Basic 인증, CSRF 토큰과 `Idempotency-Key`가 필요하다. 성공 시 HTTP 200을 반환한다.
+세 경로 모두 POST 요청에 로그인 세션, CSRF 토큰과 `Idempotency-Key`가 필요하다. 성공 시 HTTP 200을 반환한다.
 
 - CUSTOMER는 본인 주문의 `/api/v1/orders/{orderId}/cancellations`에 `{"items":[{"orderItemId":501,"quantity":3}]}`처럼 상품별 취소량을 보낸다. 전량 취소는 남은 수량을 모두 명시한다. 미확보분과 SHORTFALL부터 줄이고 실제 확보분에만 예약량과 미사용 용량을 반환한다. 결제 후에는 주문 당시 단가로 모의 환불액을 계산한다. 출고분 포함 시 요청 전체를 409로 거부한다.
 - OPERATOR는 본문 없이 `/api/v1/shipments/{id}/dispatch`로 입고가 끝난 READY 배송을 반출한다. 서울 기준 예정 출고일 당일만 허용하며 이전·이후 요청은 HTTP 409(`DISPATCH_DATE_MISMATCH`)로 거부한다. 일정 변경과 다른 날짜의 용량 재확보는 지원하지 않는다. 실물 100개, 예약 30개에서 10개 출고 시 각각 90개와 20개가 되어 가용 70개는 유지된다. 이미 사용한 용량은 반환하지 않는다.
@@ -112,13 +124,16 @@ HTTP 200 응답 예시
 
 ```powershell
 $operator = Get-Credential -UserName operator -Message "개발 운영자 계정"
-$token = Invoke-RestMethod -Uri http://127.0.0.1:8080/csrf `
-    -Authentication Basic -Credential $operator -AllowUnencryptedAuthentication -SessionVariable operatorSession
+$base = 'http://127.0.0.1:8080'
+$guest = Invoke-RestMethod "$base/csrf" -SessionVariable operatorSession
+Invoke-RestMethod "$base/api/v1/auth/login" -Method Post -WebSession $operatorSession `
+    -Headers @{ $guest.headerName = $guest.token } -ContentType 'application/x-www-form-urlencoded' `
+    -Body @{ username = $operator.UserName; password = $operator.GetNetworkCredential().Password }
+$token = Invoke-RestMethod "$base/csrf" -WebSession $operatorSession
 $receiptHeaders = @{ 'Idempotency-Key' = [Guid]::NewGuid().ToString('N') }
 $receiptHeaders[$token.headerName] = $token.token
 $incomingId = 201
 Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/v1/incoming-stocks/$incomingId/receive" `
-    -Authentication Basic -Credential $operator -AllowUnencryptedAuthentication `
     -WebSession $operatorSession -Headers $receiptHeaders -ContentType 'application/json' `
     -Method Post -Body '{"receivedQuantity":30}'
 ```
@@ -188,7 +203,7 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/v1/incoming-stocks/$incomingId
 
 ### 검증 결과
 
-PostgreSQL 18.7 Testcontainers를 포함한 `clean build`에서 XML 24개 기준 **223건 통과, 실패·오류·건너뜀 각 0건**을 확인했다. 기존 221건에 보호량 정책 검증과 V3 → V4 데이터·반환값 보존 검증을 각각 1건 추가했다.
+PostgreSQL 18.7 Testcontainers 기반 일반 회귀 테스트는 XML 24개 기준 **228건 통과, 실패·오류·건너뜀 각 0건**이다. 기존 223건에 세션 보안과 반복 주문 시 인증 비용 검증 5건을 추가했다.
 
 | 테스트 | 건수 | 확인한 내용 |
 | --- | ---: | --- |
@@ -201,13 +216,13 @@ PostgreSQL 18.7 Testcontainers를 포함한 `clean build`에서 XML 24개 기준
 | [자동 재할당](src/test/java/com/warehouse/AutomaticReallocationTests.java) | 1 | 만료 스케줄러가 꺼진 상태에서 실제 주기 실행 |
 | [데이터 접근](src/test/java/com/warehouse/DatabaseIntegrationTests.java) | 14 | 주문 저장·재조회, 재고·용량 조건부 변경, 중복·수량·외래키·예약 출처 등 제약조건 |
 | [HTTP 상태 확인](src/test/java/com/warehouse/WarehouseApplicationTests.java) | 2 | 실제 서버 HTTP 200 및 UP, 로컬 프로필 외 인증 확인 경로 차단 |
-| [개발 기반](src/test/java/com/warehouse/LocalFoundationTests.java) | 9 | 초기 데이터·권역·날짜, 재마이그레이션, V1.1 → V2 → V3 → V4 업그레이드와 기존 데이터 보호, 계정 매핑·해시, 실제 HTTP 인증·역할·CSRF |
+| [개발 기반](src/test/java/com/warehouse/LocalFoundationTests.java) | 13 | 초기 데이터·권역·날짜, 재마이그레이션, V1.1 → V2 → V3 → V4 업그레이드와 기존 데이터 보호, 계정 매핑·해시, 실제 HTTP 인증·역할·CSRF |
 | [기본 할당 계산](src/test/java/com/warehouse/AllocationServiceTests.java) | 14 | 20km 동점, 권역 우선, 출고 마감, 날짜 간 재고 중복 방지, 상품 순위, 비용·기한 비교 |
 | [모의 결제 통합](src/test/java/com/warehouse/PaymentIntegrationTests.java) | 28 | 재할당, 분할, 용량, 멱등성, 실패 원복과 재시도 |
 | [결제 시각과 자동 만료](src/test/java/com/warehouse/PaymentTimingTests.java) | 4 | 실제 잠금 대기와 만료 선점 양방향 경쟁 |
 | [결제 경계](src/test/java/com/warehouse/order/PaymentBoundaryTests.java) | 1 | 고정 시각으로 만료 직전·동일·직후 비교 |
 | [출고 계획](src/test/java/com/warehouse/PaymentPlannerTests.java) | 7 | 준비 시간과 납기, 합배송과 분할 비용, 재고·용량 공유 |
-| [주문·결제·취소·배송 HTTP 및 주문 경쟁](src/test/java/com/warehouse/OrderIntegrationTests.java) | 23 | 주문·실물 예약, HTTP 권한 및 입력, 멱등 응답, 경쟁·롤백, 배송 옵션 비교, 실제 잠금 후 기한 선택과 만료 후 재전송 |
+| [주문·결제·취소·배송 HTTP 및 주문 경쟁](src/test/java/com/warehouse/OrderIntegrationTests.java) | 24 | 주문·실물 예약, HTTP 권한 및 입력, 멱등 응답, 경쟁·롤백, 배송 옵션 비교, 실제 잠금 후 기한 선택과 만료 후 재전송 |
 | [취소와 배송](src/test/java/com/warehouse/FulfillmentIntegrationTests.java) | 13 | 혼합 예약 취소, 분할 출고, 배송 완료 판정, SHIPPING 중 부족 입고와 복구 |
 | [취소와 배송 경합](src/test/java/com/warehouse/FulfillmentConcurrencyTests.java) | 15 | 출고일 불일치와 롤백, 잠금 대기 후 시각 확인, 익일 배송 완료, 중복 요청, 응답 저장 장애와 재시도 |
 | [출고일 경계](src/test/java/com/warehouse/shipment/DispatchDateTests.java) | 1 | 서울 자정 직전과 정각, 다음 날 출고 거부 |
@@ -356,7 +371,7 @@ PostgreSQL 18.7 Testcontainers, Java 21.0.13.1, Gradle 8.14.9, Docker Desktop Li
 | 모듈러 모놀리스 | 주문·재고·할당·출고의 책임을 구분하고, 핵심 상태 변경을 단일 애플리케이션과 DB 트랜잭션으로 처리한다. |
 | PostgreSQL 18.7 · Flyway | 재고와 용량의 제약조건 및 동시 갱신을 DB에서 다루고, 같은 스키마 변경을 재현한다. |
 | Spring Data JPA · Spring JDBC | 주문과 상태 저장에는 JPA를 사용하고, 재고와 용량에는 JDBC 조건부 갱신을 사용한다. 같은 트랜잭션에서 두 변경이 함께 롤백되는지 검증한다. |
-| Spring Security · HTTP Basic | 로컬 계정의 인증 및 역할 경계를 구성하고 고객 ID를 인증 주체에서 해석한다. |
+| Spring Security · HttpSession | 로컬 계정의 인증 및 역할 경계를 구성하고 고객 ID를 인증 주체에서 해석한다. |
 | Docker Compose · Testcontainers | 개발 DB를 유지하면서 테스트 실행 시 독립적인 실행 환경을 구성한다. |
 
 ## 재고 동시성 제어 방식 비교 실험
@@ -377,7 +392,7 @@ PostgreSQL 18.7 Testcontainers, Java 21.0.13.1, Gradle 8.14.9, Docker Desktop Li
 
 단일 수량 변경은 조건부 UPDATE 한 번으로 효율적으로 처리할 수 있다. 실제 주문은 여러 센터의 실물·입고 예정 재고, 날짜별 출고 용량과 부족 예약 보호량을 함께 고려한다. [주문 생성 거래](src/main/java/com/warehouse/order/OrderCreationTransaction.java)는 후보 재고를 잠근 뒤 최신 데이터를 다시 읽어 할당 계획을 계산한다. 계산 중 다른 거래가 잠근 재고를 변경하지 못하게 하고, [조건부 UPDATE](src/main/java/com/warehouse/inventory/InventoryRepository.java)로 최종 가용량을 검증한다.
 
-계산 중에도 잠금을 보유하므로 대기가 길어질 수 있다. B보다 D의 합산 Goodput이 약 0.32% 낮았지만 통계적 유의성은 확인하지 않았다. 이 실험만으로 실제 다중 재고 처리 성능이나 현재 방식의 최적성을 판단할 수 없다. 주문 단위 부하와 DB 잠금 대기는 별도로 측정할 과제다.
+계산 중에도 잠금을 보유하므로 대기가 길어질 수 있다. B보다 D의 합산 Goodput이 약 0.32% 낮았지만 통계적 유의성은 확인하지 않았다. 이 실험만으로 실제 다중 재고 처리 성능이나 현재 방식의 최적성을 판단할 수 없다. 주문 API 실험에서는 실제 차단 관계를 표본으로 관측했다.
 
 Java 21과 Docker가 준비된 환경에서 아래 두 명령은 각각 예비 실험과 본 실험을 실행한다. 일반 빌드에는 포함되지 않는다.
 
@@ -403,7 +418,7 @@ Java 21과 Docker가 준비된 환경에서 아래 두 명령은 각각 예비 �
 
 기본 그리디는 출고 가능한 센터 수가 적은 상품부터, 동률이면 잔여 요청량 대비 가용 재고가 빠듯한 상품부터, 이후 상품 ID 순으로 처리한다. 날짜별 분할 계획과 마지막 날 일괄 계획을 비교하며, 품목을 배정할 때마다 후보와 용량을 재평가한다. 비교 대상이 제한된 휴리스틱이므로 가능한 모든 전량 조합이나 전역 최적성을 보장하지 않는다.
 
-10분과 20km는 설계 기준이다. 평가 계수와 부하 조건은 초기 실험 설정이며, 할당 알고리즘의 성능은 아직 측정하지 않았다.
+10분과 20km는 설계 기준이다. 평가 계수와 부하 조건은 초기 실험 설정이며, 할당 결과의 전역 최적성은 검증하지 않았다.
 
 ## 설계 문서
 

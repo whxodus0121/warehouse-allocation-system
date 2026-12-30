@@ -2,6 +2,9 @@ import http from 'k6/http';
 import exec from 'k6/execution';
 
 const cfg = JSON.parse(__ENV.ORDER_RUN);
+const base = 'http://127.0.0.1:' + cfg.port;
+const session = __ENV.LOGIN_EVERY !== undefined;
+const loginEvery = Number(__ENV.LOGIN_EVERY);
 const users = Array.from({length: cfg.chunks}, (_, i) => JSON.parse(__ENV['ORDER_USERS_' + i])).flat();
 export const options = {
   scenarios: { orders: {
@@ -9,11 +12,41 @@ export const options = {
     preAllocatedVUs: cfg.vus, maxVUs: cfg.vus, gracefulStop: cfg.diagnose ? '13s' : '8s',
   }},
   maxRedirects: 0,
+  noCookiesReset: session,
 };
+
+let initialized = false;
+
+function freshSession(user) {
+  const jar = new http.CookieJar();
+  const options = {jar, timeout: '10s'};
+  const guest = http.get(base + '/csrf', options);
+  if (guest.status !== 200) throw new Error('Anonymous CSRF failed');
+  const csrf = guest.json();
+  const username = 'customer' + String(user.id).padStart(3, '0');
+  const login = http.post(base + '/api/v1/auth/login', {username, password: __ENV.LOGIN_SECRET},
+    {...options, headers: {[csrf.headerName]: csrf.token}});
+  if (login.status !== 200 || login.json('customerId') !== user.id) throw new Error('Login failed');
+  const renewed = http.get(base + '/csrf', options);
+  if (renewed.status !== 200) throw new Error('Authenticated CSRF failed');
+  return {jar, csrf: renewed.json(), ms: login.timings.duration};
+}
 
 export default function () {
   const n = exec.scenario.iterationInTest;
   const user = users[exec.vu.idInTest - 1];
+  const flowStart = Date.now();
+  const fresh = loginEvery > 0 && n % loginEvery === 0 ? freshSession(user) : null;
+  const jar = fresh ? fresh.jar : http.cookieJar();
+  if (session && !fresh) {
+    const value = user.cookie.split('=')[1];
+    if (!initialized) {
+      jar.set(base + '/', 'JSESSIONID', value, {path: '/'});
+      initialized = true;
+    }
+    const cookies = jar.cookiesForURL(base + '/');
+    if (!cookies.JSESSIONID || cookies.JSESSIONID[0] !== value) throw new Error('VU lost session');
+  }
   const items = [];
   for (let j = 0; j < (cfg.shape === 'multi' ? 3 : 1); j++) {
     const productId = cfg.shape === 'disjoint' ? user.id :
@@ -24,11 +57,24 @@ export default function () {
   const payload = JSON.stringify({ addressId: user.id, items, deliveryDeadline: cfg.deadline });
   if (cfg.diagnose) console.log(['S', n, exec.scenario.startTime, exec.vu.idInTest, Date.now()].join(','));
   const start = Date.now();
-  const res = http.post('http://127.0.0.1:' + cfg.port + '/api/v1/orders', payload, {
-    headers: { 'Content-Type': 'application/json', Authorization: user.auth, Cookie: user.cookie,
-               [user.header]: user.token, 'Idempotency-Key': key }, timeout: cfg.diagnose ? '10s' : '5s',
+  const headers = {'Content-Type': 'application/json', 'Idempotency-Key': key};
+  if (!session) {
+    headers.Authorization = user.auth;
+    headers.Cookie = user.cookie;
+  }
+  if (fresh) headers[fresh.csrf.headerName] = fresh.csrf.token;
+  else headers[user.header] = user.token;
+  const res = http.post(base + '/api/v1/orders', payload, {
+    jar, headers, timeout: cfg.diagnose ? '10s' : '5s',
   });
   const end = Date.now();
+  if (fresh) {
+    const logout = http.post(base + '/api/v1/auth/logout', null, {
+      jar, headers: {[fresh.csrf.headerName]: fresh.csrf.token}, timeout: '10s',
+    });
+    if (logout.status !== 204 || jar.cookiesForURL(base + '/').JSESSIONID) throw new Error('Logout failed');
+  }
+  if (loginEvery > 0) console.log(['F', fresh ? fresh.ms : '', Date.now() - flowStart].join(','));
   let valid = false, id = 0, held = 0;
   if (res.status === 201) {
     try {

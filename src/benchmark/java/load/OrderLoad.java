@@ -73,6 +73,9 @@ public class OrderLoad {
     private int port;
     private List<Map<String,Object>> sessions;
     private boolean diagnose;
+    private boolean comparison, sessionAuth;
+    private int loginEvery;
+    private SessionCounts counts;
     private int vus=VUS;
     private Observation observer;
     private Statement db;
@@ -87,13 +90,16 @@ public class OrderLoad {
     public static void main(String[] args) throws Exception {
         Locale.setDefault(Locale.ROOT);
         String plan=args[0];
-        if (!List.of("smoke","pilot","main","vu","capacity","pools","control","locks","plain","check","distinct").contains(plan))
+        if (!List.of("smoke","pilot","main","vu","capacity","pools","control","locks","plain","check","distinct",
+                "auth-basic","auth-session","auth-scale","auth-mixed","auth-smoke").contains(plan))
             throw new IllegalArgumentException(plan);
         Path dir=Files.createDirectories(Path.of("build/order-load",plan));
         new OrderLoad(dir,args[1]).run(plan);
     }
 
     private void run(String plan) throws Exception {
+        comparison=plan.startsWith("auth-");
+        sessionAuth=comparison && !plan.equals("auth-basic");
         diagnose=!List.of("smoke","pilot","main").contains(plan);
         boolean detailed=List.of("locks","check","distinct").contains(plan);
         if(detailed)
@@ -142,6 +148,8 @@ public class OrderLoad {
                         fast=light;
                         var builder=new SpringApplicationBuilder(WarehouseApplication.class,Credentials.class);
                         if(detailed) builder.sources(Stages.class);
+                        if(!sessionAuth) builder.sources(BasicBaseline.class);
+                        if(comparison) builder.sources(SessionCounts.class);
                         var settings=new java.util.ArrayList<>(List.of(
                                 "--spring.profiles.active=local","--server.address=127.0.0.1","--server.port=0",
                                 "--server.tomcat.mbeanregistry.enabled=true","--logging.level.root=WARN",
@@ -160,11 +168,20 @@ public class OrderLoad {
                             port=app.getEnvironment().getRequiredProperty("local.server.port",Integer.class);
                             int max=app.getBean(HikariDataSource.class).getMaximumPoolSize();
                             if(max!=(pool==0?10:pool)) throw new IllegalStateException("Unexpected pool "+max);
+                            if(comparison) counts=app.getBean(SessionCounts.class);
                             seed(false);
-                            sessions=credentials();
+                            var setup=new SessionSetup(port);
+                            sessions=sessionAuth ? setup.login(vus,secret) : credentials();
+                            if(sessionAuth && (checks.sum()!=vus || counts.active()!=vus))
+                                throw new IllegalStateException("Invalid pre-login count");
                             observer=new Observation(app,connection,monitor,diagnose);
-                            System.out.printf("Ready auth=%s pool=%d deadline=%s%n",fast?"light":"bcrypt",max,day);
+                            System.out.printf("Ready auth=%s pool=%d deadline=%s%n",sessionAuth?"session":fast?"light":"bcrypt",max,day);
                             execute(plan,max);
+                            if(sessionAuth) {
+                                setup.logout(sessions);
+                                if(counts.active()!=0) throw new IllegalStateException("Sessions not released");
+                                System.out.printf("Logged out %d users, sessions=%d%n",vus,counts.active());
+                            }
                         }
                     }
                 }
@@ -205,6 +222,35 @@ public class OrderLoad {
 
     private void execute(String plan,int pool) throws Exception {
         String group=(fast?"light":"bcrypt")+pool;
+        if(comparison) {
+            runOne(plan+"-warm","spread",60,8);
+            if(plan.equals("auth-smoke")) {
+                for(int every : new int[]{0,10,1}) {
+                    loginEvery=every;
+                    runOne(plan+"-"+every,"spread",10,4);
+                }
+                return;
+            }
+            if(plan.equals("auth-mixed")) {
+                for(int round=1;round<=3;round++) {
+                    for(int i=0;i<3;i++) {
+                        int index=(i+round-1)%3;
+                        loginEvery=index==2?1:10;
+                        int rate=index==1?200:125;
+                        runOne((loginEvery==1?"fresh":"mixed")+"-"+rate+"-"+round,"spread",rate,30);
+                    }
+                }
+                return;
+            }
+            int[] rates=plan.equals("auth-scale")?new int[]{250,300,400,500}:new int[]{60,100,125,150,200};
+            for(int round=1;round<=3;round++) {
+                for(int i=0;i<rates.length;i++) {
+                    int rate=rates[(i+round-1)%rates.length];
+                    runOne(plan+"-"+rate+"-"+round,"spread",rate,30);
+                }
+            }
+            return;
+        }
         if(diagnose) {
             if(List.of("locks","plain","check","distinct").contains(plan)) {
                 var shapes=switch(plan) {
@@ -276,10 +322,13 @@ public class OrderLoad {
         pb.redirectErrorStream(true).redirectOutput(log.toFile());
         for(int i=0;i<vus;i+=32) pb.environment().put("ORDER_USERS_"+(i/32),
                 JSON.writeValueAsString(sessions.subList(i,Math.min(i+32,vus))));
+        if(sessionAuth) pb.environment().put("LOGIN_EVERY",Integer.toString(loginEvery));
+        if(loginEvery>0) pb.environment().put("LOGIN_SECRET",secret);
         String prefix=id+"-"+UUID.randomUUID();
         pb.environment().put("ORDER_RUN",JSON.writeValueAsString(Map.of("id",prefix,"shape",shape,"seed",17,
                 "port",port,"deadline",day.atTime(20,0).atZone(SEOUL).toInstant().toString(),"rate",rate,"seconds",seconds,
                 "diagnose",diagnose,"chunks",(vus+31)/32,"vus",vus)));
+        if(comparison) counts.reset();
         observer.reset();
         Stages.reset();
         checks.reset();
@@ -298,7 +347,7 @@ public class OrderLoad {
         Thread.sleep(1300);
         var out=new LinkedHashMap<String,Object>();
         out.put("id",id);
-        out.put("auth",fast?"light":"bcrypt");
+        out.put("auth",sessionAuth?(loginEvery==0?"session":loginEvery==1?"fresh":"mixed"):fast?"light":"bcrypt");
         out.put("shape",shape);
         out.put("target",rate);
         out.put("seconds",seconds);
@@ -313,8 +362,22 @@ public class OrderLoad {
         if(diagnose) observer.window(log,prefix,audit,out,vus);
         if(diagnose) Stages.report(dir,id,db,audit,out);
         out.put("auth_checks",checks.sum());
-        out.put("auth_ms",cost.sum()/1e6/checks.sum());
+        out.put("auth_ms",checks.sum()==0?"":cost.sum()/1e6/checks.sum());
         observer.finish(id,audit.start,audit.end,trace,sql,out);
+        if(comparison) {
+            long lookups=Audit.number(db,"""
+                    SELECT coalesce(sum(calls),0) FROM pg_stat_statements
+                    WHERE dbid=(SELECT oid FROM pg_database WHERE datname=current_database())
+                      AND query ILIKE 'select count(% from customers %'
+                    """);
+            out.put("customer_checks",lookups);
+            out.put("sessions_peak",counts.peak());
+            out.put("sessions_end",counts.active());
+            long logins=sessionAuth ? SessionSetup.flows(log,out,loginEvery,audit.requests.size()) : 0;
+            if(lookups!=audit.requests.size()+2*logins || counts.active()!=vus
+                    || (sessionAuth && checks.sum()!=logins))
+                throw new IllegalStateException("Lookup or session count: "+lookups+" / "+counts.active());
+        }
         if(header) results.println(String.join(",",out.keySet()));
         header=false;
         results.println(String.join(",",out.values().stream().map(v -> v instanceof Double d ? "%.5f".formatted(d) : v.toString()).toList()));
@@ -324,7 +387,7 @@ public class OrderLoad {
         System.out.printf("LOAD %s sent=%s dropped=%s committed=%s full=%s p95=%.2f cpu=%.1f pending=%s checks=%s%n",
                 id,out.get("sent"),out.get("drops"),out.get("orders"),out.get("full"),out.get("p95_ms"),
                 out.get("app_cpu_pct"),out.get("pending_peak"),checks.sum());
-        if(checks.sum()!=audit.requests.size() || (long)out.get("deadlocks")!=0 ||
+        if((!sessionAuth && checks.sum()!=audit.requests.size()) || (long)out.get("deadlocks")!=0 ||
                 (int)out.get("db_connections_peak")==0 || (long)out.get("write_tx")!=(int)out.get("orders"))
             throw new IllegalStateException("Check instrumentation: "+id);
     }

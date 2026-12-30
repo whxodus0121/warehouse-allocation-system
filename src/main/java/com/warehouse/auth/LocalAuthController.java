@@ -12,8 +12,7 @@ class LocalAuthController {
 
     @GetMapping("/api/v1/auth/me")
     Requester me(@AuthenticationPrincipal WarehousePrincipal principal) {
-        String role = principal.customerId() == null ? "OPERATOR" : "CUSTOMER";
-        return new Requester(principal.getUsername(), role, principal.customerId());
+        return Requester.from(principal);
     }
 
     @GetMapping("/csrf")
@@ -22,5 +21,9 @@ class LocalAuthController {
     }
 
     record Requester(String username, String role, Long customerId) {
+        static Requester from(WarehousePrincipal principal) {
+            String role = principal.customerId() == null ? "OPERATOR" : "CUSTOMER";
+            return new Requester(principal.getUsername(), role, principal.customerId());
+        }
     }
 }

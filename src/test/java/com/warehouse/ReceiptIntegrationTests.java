@@ -1,13 +1,10 @@
 package com.warehouse;
 
-import java.net.CookieManager;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.Base64;
 import java.util.List;
 import java.util.UUID;
 
@@ -28,7 +25,6 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
-import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -403,26 +399,22 @@ class ReceiptIntegrationTests {
     @Test
     void onlyAuthenticatedOperatorWithKeyAndCsrfCanReceiveValidatedQuantity() throws Exception {
         long id = inbound(0, 0);
-        String operator = basic("operator", OPERATOR_PASSWORD);
-        String customer = basic("customer001", CUSTOMER_PASSWORD);
         String quantity = "{\"receivedQuantity\":0}";
         var before = allRows();
-        try (var client = HttpClient.newBuilder().cookieHandler(new CookieManager()).build()) {
-            var csrf = client.send(HttpRequest.newBuilder(uri("/csrf")).header("Authorization", operator)
-                    .GET().build(), HttpResponse.BodyHandlers.ofString());
-            assertThat(csrf.statusCode()).isEqualTo(200);
-            var token = json.readTree(csrf.body());
-            assertThat(post(client, id, null, token, "http", quantity).statusCode()).isEqualTo(401);
-            assertThat(post(client, id, customer, token, "http", quantity).statusCode()).isEqualTo(403);
-            assertThat(post(client, id, operator, null, "http", quantity).statusCode()).isEqualTo(403);
-            assertThat(post(client, id, operator, token, null, quantity).statusCode()).isEqualTo(400);
+        try (var client = HttpClient.newHttpClient()) {
+            var operator = TestSession.login(client, port, "operator", OPERATOR_PASSWORD);
+            var customer = TestSession.login(client, port, "customer001", CUSTOMER_PASSWORD);
+            assertThat(post(client, id, null, true, "http", quantity).statusCode()).isEqualTo(401);
+            assertThat(post(client, id, customer, true, "http", quantity).statusCode()).isEqualTo(403);
+            assertThat(post(client, id, operator, false, "http", quantity).statusCode()).isEqualTo(403);
+            assertThat(post(client, id, operator, true, null, quantity).statusCode()).isEqualTo(400);
             for (String invalid : List.of("{}", "{\"receivedQuantity\":-1}", "{\"receivedQuantity\":1.5}")) {
-                assertThat(post(client, id, operator, token, "http", invalid).statusCode()).isEqualTo(400);
+                assertThat(post(client, id, operator, true, "http", invalid).statusCode()).isEqualTo(400);
             }
-            assertThat(post(client, id + 1, operator, token, "http", quantity).statusCode()).isEqualTo(404);
+            assertThat(post(client, id + 1, operator, true, "http", quantity).statusCode()).isEqualTo(404);
             assertThat(allRows()).isEqualTo(before);
 
-            var response = post(client, id, operator, token, "http", quantity);
+            var response = post(client, id, operator, true, "http", quantity);
             assertThat(response.statusCode()).as(response.body()).isEqualTo(200);
             var body = json.readTree(response.body());
             assertThat(body.path("incomingStockId").asLong()).isEqualTo(id);
@@ -431,37 +423,33 @@ class ReceiptIntegrationTests {
             assertThat(body.path("receivedQuantity").asInt(-1)).isZero();
             assertThat(body.path("transferredQuantity").asInt(-1)).isZero();
             assertReceipt(id, body.path("inventoryId").asLong(), 0, 0, 0);
-            var replay = post(client, id, operator, token, "http", quantity);
+            var replay = post(client, id, operator, true, "http", quantity);
             assertThat(replay.statusCode()).isEqualTo(200);
             assertThat(replay.body()).isEqualTo(response.body());
 
             long shortage = inbound(2, 0);
-            var shortResponse = post(client, shortage, operator, token, "short-http", quantity);
+            var shortResponse = post(client, shortage, operator, true, "short-http", quantity);
             assertThat(shortResponse.statusCode()).isEqualTo(200);
             assertThat(json.readTree(shortResponse.body()).path("transferredQuantity").asInt(-1)).isZero();
-            assertThat(post(client, shortage, operator, token, "short-http", quantity).body())
+            assertThat(post(client, shortage, operator, true, "short-http", quantity).body())
                     .isEqualTo(shortResponse.body());
             assertThat(number("SELECT count(*) FROM reallocation_jobs")).isOne();
             assertThat(number("SELECT quantity FROM reservations WHERE status='SHORTFALL'")).isEqualTo(2);
         }
     }
 
-    private HttpResponse<String> post(HttpClient client, long id, String auth, JsonNode token, String key, String body)
+    private HttpResponse<String> post(HttpClient client, long id, TestSession auth, boolean csrf, String key, String body)
             throws Exception {
         var request = HttpRequest.newBuilder(uri("/api/v1/incoming-stocks/" + id + "/receive"))
                 .timeout(Duration.ofSeconds(15)).header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body));
-        if (auth != null) request.header("Authorization", auth);
-        if (token != null) request.header(token.path("headerName").asString(), token.path("token").asString());
+        if (auth == null) auth = new TestSession(client, port);
+        auth.apply(request, csrf);
         if (key != null) request.header("Idempotency-Key", key);
         return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
     }
 
     private URI uri(String path) {
         return URI.create("http://127.0.0.1:" + port + path);
-    }
-
-    private static String basic(String user, String password) {
-        return "Basic " + Base64.getEncoder().encodeToString((user + ":" + password).getBytes(StandardCharsets.UTF_8));
     }
 }

@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="690" viewBox="0 0 960 690" role="img" aria-labelledby="heading desc">
+<title id="heading">주문 처리량과 응답 지연 비교</title>
+<desc id="desc">동일한 목표 요청률의 Basic과 로그인 이후 세션을 비교하고 목표 125건에서 로그인 비율별 반복 평균을 비교한다.</desc>
+<rect width="960" height="690" rx="14" fill="#f5f8fb"/>
+<g font-family="Malgun Gothic, Arial, sans-serif" font-size="15" fill="#172d45">
+<text x="32" y="40" font-weight="700" font-size="24">로그인 이후 주문 처리 성능</text>
+<rect x="590" y="25" width="18" height="14" rx="2" fill="#b3451e"/>
+<text x="618" y="38" font-weight="400" font-size="15">Basic</text>
+<rect x="702" y="25" width="18" height="14" rx="2" fill="#076f74"/>
+<text x="731" y="38" font-weight="400" font-size="15">세션 재사용</text>
+<text x="32" y="92" font-weight="600" font-size="15">목표 RPS</text>
+<text x="146" y="92" font-weight="600" font-size="15">구간 완료 (건/s)    0 – 200</text>
+<text x="548" y="92" font-weight="600" font-size="15">주문 P95 (ms)    0 – 1,200</text>
+<text x="36" y="133" font-weight="600" font-size="18">60</text>
+<rect x="146" y="110" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="146" y="110" width="83.17" height="16" rx="2" fill="#b3451e"/>
+<text x="436" y="124" font-weight="600" font-size="15">59.8</text>
+<rect x="548" y="110" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="548" y="110" width="43.58" height="16" rx="2" fill="#b3451e"/>
+<text x="838" y="124" font-weight="600" font-size="15">188.1</text>
+<rect x="146" y="132" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="146" y="132" width="83.35" height="16" rx="2" fill="#076f74"/>
+<text x="436" y="146" font-weight="600" font-size="15">60.0</text>
+<rect x="548" y="132" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="548" y="132" width="5.06" height="16" rx="2" fill="#076f74"/>
+<text x="838" y="146" font-weight="600" font-size="15">21.8</text>
+<text x="36" y="197" font-weight="600" font-size="18">100</text>
+<rect x="146" y="174" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="146" y="174" width="126.26" height="16" rx="2" fill="#b3451e"/>
+<text x="436" y="188" font-weight="600" font-size="15">90.8</text>
+<rect x="548" y="174" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="548" y="174" width="204.59" height="16" rx="2" fill="#b3451e"/>
+<text x="838" y="188" font-weight="600" font-size="15">883.1</text>
+<rect x="146" y="196" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="146" y="196" width="138.91" height="16" rx="2" fill="#076f74"/>
+<text x="436" y="210" font-weight="600" font-size="15">99.9</text>
+<rect x="548" y="196" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="548" y="196" width="6.57" height="16" rx="2" fill="#076f74"/>
+<text x="838" y="210" font-weight="600" font-size="15">28.4</text>
+<text x="36" y="261" font-weight="600" font-size="18">125</text>
+<rect x="146" y="238" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="146" y="238" width="119.73" height="16" rx="2" fill="#b3451e"/>
+<text x="436" y="252" font-weight="600" font-size="15">86.1</text>
+<rect x="548" y="238" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="548" y="238" width="253.57" height="16" rx="2" fill="#b3451e"/>
+<text x="838" y="252" font-weight="600" font-size="15">1094.6</text>
+<rect x="146" y="260" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="146" y="260" width="173.66" height="16" rx="2" fill="#076f74"/>
+<text x="436" y="274" font-weight="600" font-size="15">124.9</text>
+<rect x="548" y="260" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="548" y="260" width="6.46" height="16" rx="2" fill="#076f74"/>
+<text x="838" y="274" font-weight="600" font-size="15">27.9</text>
+<text x="36" y="325" font-weight="600" font-size="18">150</text>
+<rect x="146" y="302" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="146" y="302" width="129.55" height="16" rx="2" fill="#b3451e"/>
+<text x="436" y="316" font-weight="600" font-size="15">93.2</text>
+<rect x="548" y="302" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="548" y="302" width="211.74" height="16" rx="2" fill="#b3451e"/>
+<text x="838" y="316" font-weight="600" font-size="15">914.0</text>
+<rect x="146" y="324" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="146" y="324" width="208.41" height="16" rx="2" fill="#076f74"/>
+<text x="436" y="338" font-weight="600" font-size="15">149.9</text>
+<rect x="548" y="324" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="548" y="324" width="6.47" height="16" rx="2" fill="#076f74"/>
+<text x="838" y="338" font-weight="600" font-size="15">27.9</text>
+<text x="36" y="389" font-weight="600" font-size="18">200</text>
+<rect x="146" y="366" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="146" y="366" width="123.11" height="16" rx="2" fill="#b3451e"/>
+<text x="436" y="380" font-weight="600" font-size="15">88.6</text>
+<rect x="548" y="366" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="548" y="366" width="242.63" height="16" rx="2" fill="#b3451e"/>
+<text x="838" y="380" font-weight="600" font-size="15">1047.3</text>
+<rect x="146" y="388" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="146" y="388" width="273.83" height="16" rx="2" fill="#076f74"/>
+<text x="436" y="402" font-weight="600" font-size="15">197.0</text>
+<rect x="548" y="388" width="278" height="16" rx="2" fill="#e2eaf0"/>
+<rect x="548" y="388" width="60.54" height="16" rx="2" fill="#076f74"/>
+<text x="838" y="402" font-weight="600" font-size="15">261.3</text>
+<rect x="32" y="424" width="890" height="1" rx="2" fill="#bdccd7"/>
+<text x="32" y="462" font-weight="700" font-size="19">125 RPS에서 로그인 빈도에 따른 평균 반복 시간 (ms)</text>
+<text x="32" y="504" font-weight="600" font-size="15">기존 세션</text>
+<rect x="206" y="488" width="600" height="20" rx="2" fill="#e2eaf0"/>
+<rect x="206" y="488" width="18.94" height="20" rx="2" fill="#076f74"/>
+<text x="824" y="504" font-weight="700" font-size="15">23.2</text>
+<text x="32" y="546" font-weight="600" font-size="15">10% 신규 로그인</text>
+<rect x="206" y="530" width="600" height="20" rx="2" fill="#e2eaf0"/>
+<rect x="206" y="530" width="35.84" height="20" rx="2" fill="#3769a0"/>
+<text x="824" y="546" font-weight="700" font-size="15">43.8</text>
+<text x="32" y="588" font-weight="600" font-size="15">매번 신규 로그인</text>
+<rect x="206" y="572" width="600" height="20" rx="2" fill="#e2eaf0"/>
+<rect x="206" y="572" width="600" height="20" rx="2" fill="#b3451e"/>
+<text x="824" y="588" font-weight="700" font-size="15">733.7</text>
+<text x="32" y="642" font-weight="400" font-size="14">회차당 30초 × 3회 중앙값. 상단 지연은 주문 POST만, 하단 반복은 해당 요청의 로그인과 로그아웃을 포함한다.</text>
+<text x="32" y="666" font-weight="400" font-size="14">로그인 준비 64회는 제외했다. 과부하 시 발행하지 못한 반복은 지연 표본에 들어가지 않는다.</text>
+</g>
+</svg>

@@ -1,6 +1,5 @@
 package com.warehouse;
 
-import java.net.CookieManager;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -79,7 +78,7 @@ class LocalFoundationTests {
 
     @BeforeEach
     void openClient() {
-        client = HttpClient.newBuilder().cookieHandler(new CookieManager())
+        client = HttpClient.newBuilder()
                 .connectTimeout(Duration.ofSeconds(5)).build();
     }
 
@@ -209,7 +208,7 @@ class LocalFoundationTests {
 
     @Test
     void authenticatedCustomerIdComesFromPrincipalEvenWithAnotherIdInRequest() throws Exception {
-        var response = get(ME + "?customerId=100", basic("customer001", CUSTOMER_PASSWORD));
+        var response = get(ME + "?customerId=100", login("customer001", CUSTOMER_PASSWORD).cookie);
         assertThat(response.statusCode()).isEqualTo(200);
         JsonNode body = json.readTree(response.body());
         assertThat(body.path("customerId").asLong()).isEqualTo(1);
@@ -217,14 +216,14 @@ class LocalFoundationTests {
         assertThat(body.path("username").asString()).isEqualTo("customer001");
         assertThat(body.has("password")).isFalse();
 
-        var other = get(ME, basic("customer100", CUSTOMER_PASSWORD));
+        var other = get(ME, login("customer100", CUSTOMER_PASSWORD).cookie);
         assertThat(other.statusCode()).isEqualTo(200);
         assertThat(json.readTree(other.body()).path("customerId").asLong()).isEqualTo(100);
     }
 
     @Test
     void operatorAuthenticatesWithoutCustomerId() throws Exception {
-        var response = get(ME, basic("operator", OPERATOR_PASSWORD));
+        var response = get(ME, login("operator", OPERATOR_PASSWORD).cookie);
         assertThat(response.statusCode()).isEqualTo(200);
         JsonNode body = json.readTree(response.body());
         assertThat(body.path("role").asString()).isEqualTo("OPERATOR");
@@ -234,49 +233,129 @@ class LocalFoundationTests {
     @Test
     void missingWrongAndUnknownCredentialsAreRejected() throws Exception {
         assertThat(get(ME, null).statusCode()).isEqualTo(401);
-        assertThat(get(ME, basic("customer001", OPERATOR_PASSWORD)).statusCode()).isEqualTo(401);
-        assertThat(get(ME, basic("operator", CUSTOMER_PASSWORD)).statusCode()).isEqualTo(401);
-        assertThat(get(ME, basic("customer101", CUSTOMER_PASSWORD)).statusCode()).isEqualTo(401);
-        assertThat(get("/csrf", null).statusCode()).isEqualTo(401);
+        var guest = new TestSession(client, port);
+        assertThat(guest.signIn("customer001", OPERATOR_PASSWORD, true).statusCode()).isEqualTo(401);
+        assertThat(guest.signIn("operator", CUSTOMER_PASSWORD, true).statusCode()).isEqualTo(401);
+        assertThat(guest.signIn("customer101", CUSTOMER_PASSWORD, true).statusCode()).isEqualTo(401);
+        assertThat(get(ME, guest.cookie).statusCode()).isEqualTo(401);
+        var basic = send("GET", ME, null, Map.of("Authorization", basic("customer001", CUSTOMER_PASSWORD)));
+        assertThat(basic.statusCode()).isEqualTo(401);
+        assertThat(basic.headers().firstValue("WWW-Authenticate")).isEmpty();
     }
 
     @Test
     void roleBoundariesAndCsrfAreEnforcedByActualFilters() throws Exception {
-        String customer = basic("customer001", CUSTOMER_PASSWORD);
-        String operator = basic("operator", OPERATOR_PASSWORD);
-
-        assertThat(get(CUSTOMER_PROBE, customer).statusCode()).isEqualTo(200);
-        assertThat(get(CUSTOMER_PROBE, operator).statusCode()).isEqualTo(403);
+        var customer = login("customer001", CUSTOMER_PASSWORD);
+        var operator = login("operator", OPERATOR_PASSWORD);
+        var guest = new TestSession(client, port);
+        assertThat(get(CUSTOMER_PROBE, customer.cookie).statusCode()).isEqualTo(200);
+        assertThat(get(CUSTOMER_PROBE, operator.cookie).statusCode()).isEqualTo(403);
         assertThat(get(CUSTOMER_PROBE, null).statusCode()).isEqualTo(401);
+        assertThat(send("POST", OPERATOR_PROBE, operator.cookie, Map.of()).statusCode()).isEqualTo(403);
+        assertThat(post(OPERATOR_PROBE, operator, "invalid")).isEqualTo(403);
+        assertThat(post(OPERATOR_PROBE, operator, operator.token)).isEqualTo(204);
+        assertThat(post(OPERATOR_PROBE, customer, customer.token)).isEqualTo(403);
+        assertThat(post(OPERATOR_PROBE, guest, guest.token)).isEqualTo(401);
+    }
 
-        assertThat(send("POST", OPERATOR_PROBE, operator, Map.of()).statusCode()).isEqualTo(403);
-        var tokenResponse = get("/csrf", operator);
-        assertThat(tokenResponse.statusCode()).isEqualTo(200);
-        JsonNode csrf = json.readTree(tokenResponse.body());
-        String header = csrf.path("headerName").asString();
-        String token = csrf.path("token").asString();
-        assertThat(token).isNotBlank();
+    @Test
+    void loginRotatesSessionAndCsrfThenLogoutRevokesBoth() throws Exception {
+        String logout = "/api/v1/auth/logout";
+        var session = new TestSession(client, port);
+        var before = session.cookie;
+        var oldToken = session.token;
+        assertThat(session.signIn("customer001", CUSTOMER_PASSWORD, false).statusCode()).isEqualTo(403);
+        var success = session.signIn("customer001", CUSTOMER_PASSWORD, true);
+        assertThat(success.statusCode()).isEqualTo(200);
+        assertThat(success.headers().firstValue("Location")).isEmpty();
+        assertThat(json.readTree(success.body())).isEqualTo(json.readTree(get(ME, session.cookie).body()));
+        assertThat(before.equals(session.cookie)).isFalse();
+        assertThat(get(ME, before).statusCode()).isEqualTo(401);
+        String setCookie = success.headers().firstValue("Set-Cookie").orElseThrow();
+        assertThat(setCookie.contains("HttpOnly") && setCookie.contains("SameSite=Lax")).isTrue();
+        assertThat(post(logout, session, oldToken)).isEqualTo(403);
+        session.refresh();
+        assertThat(post(logout, session, oldToken)).isEqualTo(403);
+        var result = send("POST", logout, session.cookie, Map.of(session.header, session.token));
+        assertThat(result.statusCode()).isEqualTo(204);
+        assertThat(result.headers().allValues("Set-Cookie").stream()
+                .map(value -> value.replaceFirst("=[^;]*", "=<redacted>")).toList())
+                .anyMatch(v -> v.startsWith("JSESSIONID=") && java.net.HttpCookie.parse(v).getFirst().hasExpired());
+        assertThat(get(ME, session.cookie).statusCode()).isEqualTo(401);
+        var fresh = new TestSession(client, port);
+        String token = fresh.token;
+        fresh.token = session.token;
+        assertThat(fresh.signIn("operator", OPERATOR_PASSWORD, true).statusCode()).isEqualTo(403);
+        fresh.token = token;
+        var again = fresh.signIn("operator", OPERATOR_PASSWORD, true);
+        assertThat(again.statusCode()).isEqualTo(200);
+        assertThat(json.readTree(again.body()).path("role").asString()).isEqualTo("OPERATOR");
+    }
 
-        assertThat(send("POST", OPERATOR_PROBE, operator, Map.of(header, "invalid")).statusCode()).isEqualTo(403);
-        assertThat(send("POST", OPERATOR_PROBE, operator, Map.of(header, token)).statusCode()).isEqualTo(204);
-        assertThat(send("POST", OPERATOR_PROBE, customer, Map.of(header, token)).statusCode()).isEqualTo(403);
-        assertThat(send("POST", OPERATOR_PROBE, null, Map.of(header, token)).statusCode()).isEqualTo(401);
+    @Test
+    void inactiveSessionRequiresAnotherLogin() throws Exception {
+        var user = login("customer001", CUSTOMER_PASSWORD);
+        var timeout = get(CUSTOMER_PROBE + "/timeout", user.cookie);
+        assertThat(timeout.body()).isEqualTo("1800");
+        Thread.sleep(1500);
+        assertThat(get(ME, user.cookie).statusCode()).isEqualTo(401);
+    }
+
+    @Test
+    void removedCustomerLosesSessionEvenAfterRestoration() throws Exception {
+        var user = login("customer100", CUSTOMER_PASSWORD);
+        long address = jdbc.sql("SELECT id FROM customer_addresses WHERE customer_id=100").query(Long.class).single();
+        jdbc.sql("UPDATE customer_addresses SET customer_id=99 WHERE id=?").param(address).update();
+        try {
+            jdbc.sql("DELETE FROM customers WHERE id=100").update();
+            assertThat(get(CUSTOMER_PROBE, user.cookie).statusCode()).isEqualTo(401);
+            assertThat(new TestSession(client, port).signIn("customer100", CUSTOMER_PASSWORD, true)
+                    .statusCode()).isEqualTo(401);
+        } finally {
+            jdbc.sql("INSERT INTO customers OVERRIDING SYSTEM VALUE VALUES (100,'Dev customer 100','DEV-0100')").update();
+            jdbc.sql("UPDATE customer_addresses SET customer_id=100 WHERE id=?").param(address).update();
+        }
+        assertThat(get(ME, user.cookie).statusCode()).isEqualTo(401);
+    }
+
+    @Test
+    void lookupOutageFailsClosedWithoutRevokingValidIdentity() throws Exception {
+        var user = login("customer001", CUSTOMER_PASSWORD);
+        var operator = login("operator", OPERATOR_PASSWORD);
+        jdbc.sql("ALTER TABLE customers RENAME TO unavailable_customers").update();
+        try {
+            assertThat(get(ME, user.cookie).statusCode()).isEqualTo(503);
+            assertThat(new TestSession(client, port).signIn("customer001", CUSTOMER_PASSWORD, true)
+                    .statusCode()).isEqualTo(503);
+            assertThat(get(ME, operator.cookie).statusCode()).isEqualTo(200);
+        } finally {
+            jdbc.sql("ALTER TABLE unavailable_customers RENAME TO customers").update();
+        }
+        assertThat(get(ME, user.cookie).statusCode()).isEqualTo(200);
+    }
+
+    private TestSession login(String name, String password) throws Exception {
+        return TestSession.login(client, port, name, password);
+    }
+
+    private int post(String path, TestSession session, String token) throws Exception {
+        return send("POST", path, session.cookie, Map.of(session.header, token)).statusCode();
     }
 
     private long count(String table) {
         return jdbc.sql("SELECT count(*) FROM " + table).query(Long.class).single();
     }
 
-    private HttpResponse<String> get(String path, String authorization) throws Exception {
-        return send("GET", path, authorization, Map.of());
+    private HttpResponse<String> get(String path, String cookie) throws Exception {
+        return send("GET", path, cookie, Map.of());
     }
 
-    private HttpResponse<String> send(String method, String path, String authorization,
+    private HttpResponse<String> send(String method, String path, String cookie,
                                       Map<String, String> headers) throws Exception {
         var request = HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + port + path))
                 .timeout(Duration.ofSeconds(10)).method(method, HttpRequest.BodyPublishers.noBody());
-        if (authorization != null) {
-            request.header("Authorization", authorization);
+        if (cookie != null) {
+            request.header("Cookie", cookie);
         }
         headers.forEach(request::header);
         return client.send(request.build(), HttpResponse.BodyHandlers.ofString());
@@ -310,6 +389,13 @@ class LocalFoundationTests {
         @GetMapping(CUSTOMER_PROBE)
         long customer(@AuthenticationPrincipal WarehousePrincipal principal) {
             return principal.requireCustomerId();
+        }
+
+        @GetMapping(CUSTOMER_PROBE + "/timeout")
+        int shorten(jakarta.servlet.http.HttpSession session) {
+            int original = session.getMaxInactiveInterval();
+            session.setMaxInactiveInterval(1);
+            return original;
         }
 
         @PostMapping(OPERATOR_PROBE)
