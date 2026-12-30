@@ -38,9 +38,29 @@ tasks.named('test') {
 }
 
 sourceSets {
+    faultTest {
+        compileClasspath = sourceSets.main.output + sourceSets.test.output.classesDirs + configurations.testCompileClasspath
+        runtimeClasspath = output + sourceSets.main.output + sourceSets.test.output.classesDirs + configurations.testRuntimeClasspath
+    }
     benchmark {
         compileClasspath = sourceSets.main.output + configurations.testCompileClasspath
         runtimeClasspath = output + configurations.testRuntimeClasspath
+    }
+}
+
+// Explicit only. Child JVMs need the application and the test-only transaction observer.
+tasks.register('faultTest', Test) {
+    group = 'verification'
+    description = 'Exercise process loss, backend termination, deadlock and durable job recovery'
+    testClassesDirs = sourceSets.faultTest.output.classesDirs
+    classpath = sourceSets.faultTest.runtimeClasspath
+    useJUnitPlatform()
+    maxHeapSize = '256m'
+    timeout = Duration.ofMinutes(12)
+    doFirst {
+        def argsFile = temporaryDir.toPath().resolve('child.args').toFile()
+        argsFile.setText('-cp "' + (classpath - sourceSets.test.output.classesDirs).asPath.replace('\\', '/') + '"\n', 'UTF-8')
+        systemProperty 'fault.child.args', argsFile.absolutePath
     }
 }
 
