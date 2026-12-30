@@ -237,6 +237,16 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/v1/incoming-stocks/$incomingId
 - JDBC 조건부 `UPDATE`는 잔여량 검사와 수량 증가를 한 문장으로 처리한다. 별도 조회 후 갱신하는 사이에 값이 바뀌는 문제를 줄이며, 변경 행 수가 0이면 확보되지 않은 것으로 판단할 수 있다.
 - Docker 엔진을 실행한 상태에서 `.\gradlew.bat clean build`로 검증한다. Testcontainers에서 PostgreSQL 18.7을 실행한다. 기본 프로필 테스트는 `warehouse_test`를, 로컬 프로필 테스트는 별도 컨테이너의 `warehouse_dev`를, 만료 테스트는 `warehouse_expiration_test`를 사용해 실제 개발 데이터와 분리한다. 테스트에는 Compose DB와 개발 비밀번호가 필요 없다.
 
+### 빌드와 CI
+
+[GitHub Actions](.github/workflows/ci.yml)는 main push, main 대상 PR 및 수동 실행에서 Ubuntu 24.04, Temurin 21, Gradle Wrapper와 Gradle 캐시를 사용한다. Docker 엔진과 Wrapper 실행 권한을 확인하고 아래 범위를 검증한다. Windows PowerShell 재현 명령은 다음과 같다.
+
+```powershell
+.\gradlew.bat build compileBenchmarkJava lockTrialTest faultTest --rerun-tasks --max-workers=1 --no-daemon
+```
+
+Linux에서는 `./gradlew`로 실행하며 CI 시간대는 Asia/Seoul로 설정한다. 자식 JVM은 현재 Java 설치 경로에서 실행하고 테스트별 임시 DB와 자격 증명을 사용한다. 테스트 실패 시 Actions 실행 페이지의 `test-reports`에서 HTML 및 XML을 7일간 확인할 수 있다. CI는 30분으로 제한한다. 부하 발생과 장시간 성능 비교는 공유 러너의 자원 편차와 반복 실행 비용 때문에 제외하고 벤치마크 코드만 컴파일한다.
+
 ### 검증 결과
 
 PostgreSQL 18.7 Testcontainers를 사용한 로컬 검증에서 일반 테스트 **234건**, 선택적 잠금 **10건**, [실제 장애 복구](docs/design/fault-recovery.md) **5건**이 통과했다. 총 249건에서 실패·오류·건너뜀은 0건이다. 기존 243건에 모니터링 테스트 6건을 추가했다.
