@@ -12,6 +12,7 @@ final class Window {
         long origin=0, last=0, occupied=0;
         int duration=audit.seconds*1000;
         int[] changes=new int[duration+1];
+        int full=0;
         int arrivals=0, completed=0, replies=0, late=0;
         double iteration=0;
         var starts=new HashSet<String>();
@@ -35,7 +36,10 @@ final class Window {
                         changes[Math.min(to,duration)]--;
                         occupied+=Math.min(to,duration)-from;
                     }
-                    if(to<duration) completed++;
+                    if(to<duration) {
+                        completed++;
+                        if (c[5].equals("201") && Integer.parseInt(c[8])==audit.width()) full++;
+                    }
                     if(Integer.parseInt(c[5])>0) replies++;
                     last=Math.max(last,to);
                 }
@@ -46,6 +50,7 @@ final class Window {
             throw new IllegalStateException("Iteration accounting mismatch");
         for(long at:commits.values()) if(at>=origin+duration) late++;
         int running=0,peak=0,checkpoint=0;
+        if(prefix.startsWith("trial-")) out.put("window_full",full);
         out.put("vus",vus);
         out.put("used_vus",workers.size());
         for(int i=0;i<duration;i++) {

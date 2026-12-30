@@ -48,8 +48,10 @@ export default function () {
     if (!cookies.JSESSIONID || cookies.JSESSIONID[0] !== value) throw new Error('VU lost session');
   }
   const items = [];
-  for (let j = 0; j < (cfg.shape === 'multi' ? 3 : 1); j++) {
-    const productId = cfg.shape === 'disjoint' ? user.id :
+  for (let j = 0; j < (cfg.shape === 'multi' ? 3 : cfg.shape === 'inbound' ? 2 : 1); j++) {
+    const productId = cfg.shape === 'edge' ? 1 + Math.floor(n / 40) % 100 :
+      cfg.shape === 'inbound' ? 1 + 2 * ((cfg.seed + 37*n) % 50) + j :
+      cfg.shape === 'disjoint' ? user.id :
       ['hot', 'short', 'split', 'distinct'].includes(cfg.shape) ? 1 : 1 + (cfg.seed + 37*n + 13*j) % 100;
     items.push({ productId, quantity: 1 });
   }

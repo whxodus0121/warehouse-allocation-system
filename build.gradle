@@ -56,6 +56,28 @@ tasks.register('orderLoad', JavaExec) {
              ? '.gradle/order-tools/k6-v2.4.0-windows-amd64/k6.exe' : 'build/order-tools/k6-v2.4.0-windows-amd64/k6.exe')
 }
 
+// Prepare a local Java argument file so a long run need not keep Gradle in memory.
+tasks.register('lockTrialArgs') {
+    group = 'verification'
+    dependsOn tasks.named('benchmarkClasses'), tasks.named('classes')
+    doLast {
+        def cp = tasks.named('orderLoad').get().classpath.asPath.replace('\\', '/')
+        layout.buildDirectory.file('lock-trial.args').get().asFile.setText(
+                "-Xms64m -Xmx256m -cp \"${cp}\" load.OrderLoad\n", 'UTF-8')
+    }
+}
+
+// Explicit integration checks for the experimental strategy. Not attached to build or check.
+tasks.register('lockTrialTest', Test) {
+    group = 'verification'
+    description = 'Exercise order lock strategies with independent PostgreSQL transactions'
+    testClassesDirs = sourceSets.benchmark.output.classesDirs
+    classpath = sourceSets.main.output + sourceSets.benchmark.runtimeClasspath
+    javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(21) }
+    useJUnitPlatform()
+    include '**/LockTrialTests.class'
+}
+
 tasks.register('inventoryBenchmark', JavaExec) {
     group = 'verification'
     description = 'Run the PostgreSQL inventory pilot or use -PbenchmarkProfile=main'

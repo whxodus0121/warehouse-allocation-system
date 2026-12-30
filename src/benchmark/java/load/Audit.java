@@ -49,6 +49,10 @@ final class Audit {
         if(!ok) throw new IllegalStateException(message);
     }
 
+    int width() {
+        return shape.equals("multi") ? 3 : shape.equals("inbound") ? 2 : 1;
+    }
+
     void validate(Map<String,Object> out) throws Exception {
         var status=new TreeMap<Integer,Integer>();
         var ok=new ArrayList<Double>();
@@ -86,14 +90,15 @@ final class Audit {
         require(number(db,"""
                 SELECT count(*) FROM reservations r JOIN order_items oi ON oi.id=r.order_item_id
                 LEFT JOIN inventory i ON i.id=r.inventory_id
-                WHERE r.status<>'SHORTFALL' AND (r.status<>'HELD' OR i.product_id IS DISTINCT FROM oi.product_id
+                LEFT JOIN incoming_stocks s ON s.id=r.incoming_stock_id
+                WHERE r.status<>'SHORTFALL' AND (r.status<>'HELD' OR coalesce(i.product_id,s.product_id) IS DISTINCT FROM oi.product_id
                                                 OR r.quantity<>1)
                 """)==0,"Invalid reservation");
         require(number(db,"SELECT count(*) FROM reservations WHERE status='SHORTFALL'")==100
                 && number(db,"SELECT sum(allocated_capacity) FROM warehouse_capacities")==0
                 && number(db,"SELECT count(*) FROM reallocation_jobs")==0,"Fixture changed");
         int committed=0,full=0,partial=0,empty=0,units=0,afterTimeout=0,accepted=0,success=0;
-        int width=shape.equals("multi")?3:1;
+        int width=width();
         var seen=new java.util.HashSet<String>();
         try(var r=db.executeQuery("""
                 WITH items AS (
@@ -134,7 +139,23 @@ final class Audit {
         require(success==ok.size() && committed==number(db,"SELECT count(*)-100 FROM orders")
                 && committed==number(db,"SELECT count(*) FROM idempotency_keys")
                 && units==number(db,"SELECT count(*) FROM reservations WHERE status='HELD'"),"Missing/duplicate orders");
-        require(shape.equals("short") ? units==Math.min(committed,20) : full==committed,"Unexpected shortage");
+        if (shape.equals("edge")) {
+            int expected = products.values().stream().mapToInt(n -> Math.min(n,15)).sum();
+            require(units == expected, "Depletion count mismatch");
+        } else {
+            require(shape.equals("short") ? units==Math.min(committed,20) : full==committed,"Unexpected shortage");
+        }
+        if (shape.equals("inbound")) {
+            require(number(db, """
+                    SELECT count(*) FROM incoming_stocks s WHERE s.reserved_quantity <>
+                      (SELECT coalesce(sum(quantity),0) FROM reservations WHERE incoming_stock_id=s.id
+                        AND status IN ('HELD','CONFIRMED'))
+                    """)==0 && number(db, "SELECT sum(reserved_quantity) FROM incoming_stocks")==committed,
+                    "Incoming quantity mismatch");
+        } else {
+            require(number(db,"SELECT count(*) FROM reservations WHERE status='HELD' AND inventory_id IS NULL")==0,
+                    "Unexpected incoming reservation");
+        }
         out.put("orders",committed);
         out.put("full",full);
         out.put("partial",partial);

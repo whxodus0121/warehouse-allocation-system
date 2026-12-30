@@ -83,30 +83,8 @@ public class OrderCreationTransaction {
 
         var shipping = new ShippingAddress(address.recipientName(), address.phoneNumber(), address.address(),
                 address.detailAddress(), address.postalCode(), address.regionCode());
-        var through = created.atZone(AllocationService.BUSINESS_ZONE).toLocalDate().plusDays(1);
-        if (request.deliveryDeadline() != null) {
-            if (!allocation.defaultDeadlines(created).contains(request.deliveryDeadline())) {
-                throw ApiException.invalid("배송 기한은 미래의 당일 또는 익일 20시여야 합니다.");
-            }
-            through = request.deliveryDeadline().atZone(AllocationService.BUSINESS_ZONE).toLocalDate();
-        }
-        var incoming = new HashSet<>(inventory.lockIncoming(
-                candidates.findIncomingIds(address.regionCode(), productIds, through)));
-        var locked = new HashSet<>(inventory.lockCandidates(selection.inventoryIds()));
-        Instant currentTime = clock.instant();
-        if (!currentTime.isBefore(expiresAt)) throw ApiException.temporary();
-        if (request.deliveryDeadline() != null
-                && !allocation.defaultDeadlines(currentTime).contains(request.deliveryDeadline())) {
-            throw ApiException.invalid("배송 기한은 미래의 당일 또는 익일 20시여야 합니다.");
-        }
-        var day = currentTime.atZone(AllocationService.BUSINESS_ZONE).toLocalDate();
-        if (request.deliveryDeadline() == null) through = day.plusDays(1);
-        var fresh = candidates.find(address.regionCode(), productIds, day, through);
-        if (fresh.stream().anyMatch(candidate -> candidate.incomingStockId() == null
-                ? !locked.contains(candidate.inventoryId()) : !incoming.contains(candidate.incomingStockId()))) {
-            throw ApiException.temporary();
-        }
-        var plan = allocation.choose(demands, fresh, currentTime, request.deliveryDeadline());
+        var plan = lockAndPlan(address.regionCode(), productIds, selection.inventoryIds(), demands,
+                created, expiresAt, request.deliveryDeadline());
         if (!clock.instant().isBefore(expiresAt)) throw ApiException.temporary();
 
         inventory.verifyIncoming(plan.allocations().stream().map(AllocationService.Allocation::source));
@@ -133,5 +111,33 @@ public class OrderCreationTransaction {
         var stored = new StoredResponse(201, json.writeValueAsString(response), "/api/v1/orders/" + order.getId());
         idempotency.complete(actor, OPERATION, key, stored);
         return stored;
+    }
+
+    protected AllocationService.Plan lockAndPlan(String region, List<Long> productIds, List<Long> inventoryIds,
+            List<AllocationService.Demand> demands, Instant created, Instant expiresAt, Instant deadline) {
+        var through = created.atZone(AllocationService.BUSINESS_ZONE).toLocalDate().plusDays(1);
+        if (deadline != null) {
+            if (!allocation.defaultDeadlines(created).contains(deadline)) {
+                throw ApiException.invalid("배송 기한은 미래의 당일 또는 익일 20시여야 합니다.");
+            }
+            through = deadline.atZone(AllocationService.BUSINESS_ZONE).toLocalDate();
+        }
+        var incoming = new HashSet<>(inventory.lockIncoming(
+                candidates.findIncomingIds(region, productIds, through)));
+        var locked = new HashSet<>(inventory.lockCandidates(inventoryIds));
+        Instant currentTime = clock.instant();
+        if (!currentTime.isBefore(expiresAt)) throw ApiException.temporary();
+        if (deadline != null
+                && !allocation.defaultDeadlines(currentTime).contains(deadline)) {
+            throw ApiException.invalid("배송 기한은 미래의 당일 또는 익일 20시여야 합니다.");
+        }
+        var day = currentTime.atZone(AllocationService.BUSINESS_ZONE).toLocalDate();
+        if (deadline == null) through = day.plusDays(1);
+        var fresh = candidates.find(region, productIds, day, through);
+        if (fresh.stream().anyMatch(candidate -> candidate.incomingStockId() == null
+                ? !locked.contains(candidate.inventoryId()) : !incoming.contains(candidate.incomingStockId()))) {
+            throw ApiException.temporary();
+        }
+        return allocation.choose(demands, fresh, currentTime, deadline);
     }
 }

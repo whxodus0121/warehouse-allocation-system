@@ -74,6 +74,7 @@ public class OrderLoad {
     private List<Map<String,Object>> sessions;
     private boolean diagnose;
     private boolean comparison, sessionAuth;
+    private LockTrial trial;
     private int loginEvery;
     private SessionCounts counts;
     private int vus=VUS;
@@ -91,14 +92,16 @@ public class OrderLoad {
         Locale.setDefault(Locale.ROOT);
         String plan=args[0];
         if (!List.of("smoke","pilot","main","vu","capacity","pools","control","locks","plain","check","distinct",
-                "auth-basic","auth-session","auth-scale","auth-mixed","auth-smoke").contains(plan))
+                "auth-basic","auth-session","auth-scale","auth-mixed","auth-smoke","trial-smoke","trial-main").contains(plan))
             throw new IllegalArgumentException(plan);
-        Path dir=Files.createDirectories(Path.of("build/order-load",plan));
+        int resume=plan.equals("trial-main") ? Integer.getInteger("trial.resume",0) : 0;
+        if(resume<0 || resume>=90) throw new IllegalArgumentException("Invalid resume offset");
+        Path dir=Files.createDirectories(Path.of("build/order-load",resume==0?plan:plan+"-"+resume));
         new OrderLoad(dir,args[1]).run(plan);
     }
 
     private void run(String plan) throws Exception {
-        comparison=plan.startsWith("auth-");
+        comparison=plan.startsWith("auth-") || plan.startsWith("trial-");
         sessionAuth=comparison && !plan.equals("auth-basic");
         diagnose=!List.of("smoke","pilot","main").contains(plan);
         boolean detailed=List.of("locks","check","distinct").contains(plan);
@@ -147,6 +150,7 @@ public class OrderLoad {
                     for (boolean light : modes) {
                         fast=light;
                         var builder=new SpringApplicationBuilder(WarehouseApplication.class,Credentials.class);
+                        if(plan.startsWith("trial-")) builder.sources(LockTrial.class);
                         if(detailed) builder.sources(Stages.class);
                         if(!sessionAuth) builder.sources(BasicBaseline.class);
                         if(comparison) builder.sources(SessionCounts.class);
@@ -168,6 +172,7 @@ public class OrderLoad {
                             port=app.getEnvironment().getRequiredProperty("local.server.port",Integer.class);
                             int max=app.getBean(HikariDataSource.class).getMaximumPoolSize();
                             if(max!=(pool==0?10:pool)) throw new IllegalStateException("Unexpected pool "+max);
+                            if(plan.startsWith("trial-")) trial=app.getBean(LockTrial.class);
                             if(comparison) counts=app.getBean(SessionCounts.class);
                             seed(false);
                             var setup=new SessionSetup(port);
@@ -222,6 +227,10 @@ public class OrderLoad {
 
     private void execute(String plan,int pool) throws Exception {
         String group=(fast?"light":"bcrypt")+pool;
+        if(trial!=null) {
+            runTrials(plan.equals("trial-smoke"));
+            return;
+        }
         if(comparison) {
             runOne(plan+"-warm","spread",60,8);
             if(plan.equals("auth-smoke")) {
@@ -311,8 +320,31 @@ public class OrderLoad {
         }
     }
 
+    private void runTrials(boolean smoke) throws Exception {
+        var shapes=List.of("distinct","hot","disjoint","split","multi","edge","inbound","protected",
+                "distinct","hot");
+        for(var policy:LockTrial.Policy.values()) {
+            trial.reset(policy);
+            runOne("trial-"+policy+"-warm","disjoint",50,smoke?4:8);
+        }
+        int skip=smoke?0:Integer.getInteger("trial.resume",0);
+        for(int round=0;round<(smoke?1:3);round++) {
+            for(int i=0;i<(smoke?8:shapes.size());i++) {
+                String shape=shapes.get(i);
+                int rate=smoke?40:i<8?250:60;
+                for(int j=0;j<3;j++) {
+                    if(skip>0) { skip--; continue; }
+                    var policy=LockTrial.Policy.values()[(i+j+round)%3];
+                    trial.reset(policy);
+                    runOne("trial-"+policy+"-"+shape+"-"+rate+"-"+(round+1),shape,rate,smoke?4:30);
+                }
+            }
+        }
+    }
+
     private void runOne(String id,String shape,int rate,int seconds) throws Exception {
         seed(shape.equals("short"));
+        if(trial!=null) TrialData.prepare(db,shape);
         if(shape.equals("split")) db.execute(Files.readString(SOURCE.resolve("split.sql")));
         if(shape.equals("distinct")) db.execute(Files.readString(SOURCE.resolve("distinct.sql")));
         Thread.sleep(1300);
@@ -351,6 +383,7 @@ public class OrderLoad {
         out.put("shape",shape);
         out.put("target",rate);
         out.put("seconds",seconds);
+        if(trial!=null) out.put("sql_calls",TrialData.calls(db));
         var audit=new Audit(log,db,prefix,shape,rate,seconds);
         observer.database(out,(audit.end-audit.start)/1000d);
         for(int i=0; i<=50; i++) {
@@ -377,6 +410,10 @@ public class OrderLoad {
             if(lookups!=audit.requests.size()+2*logins || counts.active()!=vus
                     || (sessionAuth && checks.sum()!=logins))
                 throw new IllegalStateException("Lookup or session count: "+lookups+" / "+counts.active());
+        }
+        if(trial!=null) {
+            trial.report(out);
+            TrialData.verify(db,shape,out);
         }
         if(header) results.println(String.join(",",out.keySet()));
         header=false;
