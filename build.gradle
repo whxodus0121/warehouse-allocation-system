@@ -39,9 +39,21 @@ tasks.named('test') {
 
 sourceSets {
     benchmark {
-        compileClasspath = configurations.testCompileClasspath
+        compileClasspath = sourceSets.main.output + configurations.testCompileClasspath
         runtimeClasspath = output + configurations.testRuntimeClasspath
     }
+}
+
+tasks.register('orderLoad', JavaExec) {
+    group = 'verification'
+    description = 'Run isolated loopback order API load tests with k6'
+    classpath = sourceSets.main.output + sourceSets.benchmark.runtimeClasspath
+    mainClass = 'load.OrderLoad'
+    javaLauncher = javaToolchains.launcherFor { languageVersion = JavaLanguageVersion.of(21) }
+    maxHeapSize = '512m'
+    args providers.gradleProperty('orderPlan').getOrElse('smoke'),
+         providers.gradleProperty('k6').getOrElse(file('.gradle/order-tools/k6-v2.4.0-windows-amd64/k6.exe').exists()
+             ? '.gradle/order-tools/k6-v2.4.0-windows-amd64/k6.exe' : 'build/order-tools/k6-v2.4.0-windows-amd64/k6.exe')
 }
 
 tasks.register('inventoryBenchmark', JavaExec) {

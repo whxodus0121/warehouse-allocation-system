@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="360" viewBox="0 0 1000 360" role="img" aria-labelledby="title desc">
+<title id="title">Order API throughput and latency</title><desc id="desc">Full Basic authentication by offered rate, then lightweight verification at 500 target requests per second by pool size. Vertical axes start at zero.</desc>
+<rect width="1000" height="360" fill="#f8fafc"/><g font-family="Segoe UI, sans-serif" fill="#183349">
+<text x="54" y="30" font-size="17" text-anchor="start" fill="#122f46" font-weight="650">A   Basic + BCrypt · pool 10</text>
+<text x="54" y="57" font-size="13" text-anchor="start" fill="#076885" font-weight="600">Completed RPS</text>
+<text x="454" y="57" font-size="13" text-anchor="end" fill="#ab420e" font-weight="600">P95 (ms)</text>
+<rect x="54" y="294" width="400" height="1" fill="#d6e0e8"/>
+<text x="46" y="298" font-size="12" text-anchor="end" fill="#076885" font-weight="400">0</text>
+<text x="461" y="298" font-size="12" text-anchor="start" fill="#ab420e" font-weight="400">0</text>
+<rect x="54" y="243" width="400" height="1" fill="#d6e0e8"/>
+<text x="46" y="247" font-size="12" text-anchor="end" fill="#076885" font-weight="400">50</text>
+<text x="461" y="247" font-size="12" text-anchor="start" fill="#ab420e" font-weight="400">100</text>
+<rect x="54" y="192" width="400" height="1" fill="#d6e0e8"/>
+<text x="46" y="196" font-size="12" text-anchor="end" fill="#076885" font-weight="400">100</text>
+<text x="461" y="196" font-size="12" text-anchor="start" fill="#ab420e" font-weight="400">200</text>
+<rect x="54" y="141" width="400" height="1" fill="#d6e0e8"/>
+<text x="46" y="145" font-size="12" text-anchor="end" fill="#076885" font-weight="400">150</text>
+<text x="461" y="145" font-size="12" text-anchor="start" fill="#ab420e" font-weight="400">300</text>
+<rect x="54" y="90" width="400" height="1" fill="#d6e0e8"/>
+<text x="46" y="94" font-size="12" text-anchor="end" fill="#076885" font-weight="400">200</text>
+<text x="461" y="94" font-size="12" text-anchor="start" fill="#ab420e" font-weight="400">400</text>
+<rect x="63" y="243.4" width="28" height="50.6" fill="#076885"/>
+<text x="77" y="235.4" font-size="12" text-anchor="middle" fill="#076885" font-weight="600">50</text>
+<rect x="97" y="250.8" width="28" height="43.2" fill="#ab420e"/>
+<text x="111" y="242.8" font-size="12" text-anchor="middle" fill="#ab420e" font-weight="600">85</text>
+<text x="94" y="314" font-size="13" text-anchor="middle" fill="#183349" font-weight="400">50</text>
+<rect x="143" y="193.2" width="28" height="100.8" fill="#076885"/>
+<text x="157" y="185.2" font-size="12" text-anchor="middle" fill="#076885" font-weight="600">99</text>
+<rect x="177" y="182.9" width="28" height="111.1" fill="#ab420e"/>
+<text x="191" y="174.9" font-size="12" text-anchor="middle" fill="#ab420e" font-weight="600">218</text>
+<text x="174" y="314" font-size="13" text-anchor="middle" fill="#183349" font-weight="400">100</text>
+<rect x="223" y="171.4" width="28" height="122.6" fill="#076885"/>
+<text x="237" y="163.4" font-size="12" text-anchor="middle" fill="#076885" font-weight="600">120</text>
+<rect x="257" y="148.5" width="28" height="145.5" fill="#ab420e"/>
+<text x="271" y="140.5" font-size="12" text-anchor="middle" fill="#ab420e" font-weight="600">285</text>
+<text x="254" y="314" font-size="13" text-anchor="middle" fill="#183349" font-weight="400">125</text>
+<rect x="303" y="159.4" width="28" height="134.6" fill="#076885"/>
+<text x="317" y="151.4" font-size="12" text-anchor="middle" fill="#076885" font-weight="600">132</text>
+<rect x="337" y="156.8" width="28" height="137.2" fill="#ab420e"/>
+<text x="351" y="148.8" font-size="12" text-anchor="middle" fill="#ab420e" font-weight="600">269</text>
+<text x="334" y="314" font-size="13" text-anchor="middle" fill="#183349" font-weight="400">150</text>
+<rect x="383" y="158.2" width="28" height="135.8" fill="#076885"/>
+<text x="397" y="150.2" font-size="12" text-anchor="middle" fill="#076885" font-weight="600">133</text>
+<rect x="417" y="151.2" width="28" height="142.8" fill="#ab420e"/>
+<text x="431" y="143.2" font-size="12" text-anchor="middle" fill="#ab420e" font-weight="600">280</text>
+<text x="414" y="314" font-size="13" text-anchor="middle" fill="#183349" font-weight="400">200</text>
+<text x="254" y="341" font-size="14" text-anchor="middle" fill="#183349" font-weight="400">Target requests per second</text>
+<text x="554" y="30" font-size="17" text-anchor="start" fill="#122f46" font-weight="650">B   Light verification · 500 target RPS</text>
+<text x="554" y="57" font-size="13" text-anchor="start" fill="#076885" font-weight="600">Completed RPS</text>
+<text x="954" y="57" font-size="13" text-anchor="end" fill="#ab420e" font-weight="600">P95 (ms)</text>
+<rect x="554" y="294" width="400" height="1" fill="#d6e0e8"/>
+<text x="546" y="298" font-size="12" text-anchor="end" fill="#076885" font-weight="400">0</text>
+<text x="961" y="298" font-size="12" text-anchor="start" fill="#ab420e" font-weight="400">0</text>
+<rect x="554" y="243" width="400" height="1" fill="#d6e0e8"/>
+<text x="546" y="247" font-size="12" text-anchor="end" fill="#076885" font-weight="400">150</text>
+<text x="961" y="247" font-size="12" text-anchor="start" fill="#ab420e" font-weight="400">50</text>
+<rect x="554" y="192" width="400" height="1" fill="#d6e0e8"/>
+<text x="546" y="196" font-size="12" text-anchor="end" fill="#076885" font-weight="400">300</text>
+<text x="961" y="196" font-size="12" text-anchor="start" fill="#ab420e" font-weight="400">100</text>
+<rect x="554" y="141" width="400" height="1" fill="#d6e0e8"/>
+<text x="546" y="145" font-size="12" text-anchor="end" fill="#076885" font-weight="400">450</text>
+<text x="961" y="145" font-size="12" text-anchor="start" fill="#ab420e" font-weight="400">150</text>
+<rect x="554" y="90" width="400" height="1" fill="#d6e0e8"/>
+<text x="546" y="94" font-size="12" text-anchor="end" fill="#076885" font-weight="400">600</text>
+<text x="961" y="94" font-size="12" text-anchor="start" fill="#ab420e" font-weight="400">200</text>
+<rect x="573" y="197.7" width="28" height="96.3" fill="#076885"/>
+<text x="587" y="189.7" font-size="12" text-anchor="middle" fill="#076885" font-weight="600">283</text>
+<rect x="607" y="117.3" width="28" height="176.7" fill="#ab420e"/>
+<text x="621" y="109.3" font-size="12" text-anchor="middle" fill="#ab420e" font-weight="600">173</text>
+<text x="604" y="314" font-size="13" text-anchor="middle" fill="#183349" font-weight="400">5</text>
+<rect x="673" y="135.4" width="28" height="158.6" fill="#076885"/>
+<text x="687" y="127.4" font-size="12" text-anchor="middle" fill="#076885" font-weight="600">466</text>
+<rect x="707" y="199.6" width="28" height="94.4" fill="#ab420e"/>
+<text x="721" y="191.6" font-size="12" text-anchor="middle" fill="#ab420e" font-weight="600">93</text>
+<text x="704" y="314" font-size="13" text-anchor="middle" fill="#183349" font-weight="400">10</text>
+<rect x="773" y="126.5" width="28" height="167.5" fill="#076885"/>
+<text x="787" y="118.5" font-size="12" text-anchor="middle" fill="#076885" font-weight="600">493</text>
+<rect x="807" y="228.8" width="28" height="65.2" fill="#ab420e"/>
+<text x="821" y="220.8" font-size="12" text-anchor="middle" fill="#ab420e" font-weight="600">64</text>
+<text x="804" y="314" font-size="13" text-anchor="middle" fill="#183349" font-weight="400">20</text>
+<rect x="873" y="125.6" width="28" height="168.4" fill="#076885"/>
+<text x="887" y="117.6" font-size="12" text-anchor="middle" fill="#076885" font-weight="600">495</text>
+<rect x="907" y="249.8" width="28" height="44.2" fill="#ab420e"/>
+<text x="921" y="241.8" font-size="12" text-anchor="middle" fill="#ab420e" font-weight="600">43</text>
+<text x="904" y="314" font-size="13" text-anchor="middle" fill="#183349" font-weight="400">50</text>
+<text x="754" y="341" font-size="14" text-anchor="middle" fill="#183349" font-weight="400">HikariCP maximum pool size</text>
+</g></svg>
