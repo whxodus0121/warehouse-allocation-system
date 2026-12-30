@@ -3,6 +3,7 @@ package com.warehouse.order;
 import java.util.TreeMap;
 
 import com.warehouse.common.ApiException;
+import com.warehouse.common.BusinessMetrics;
 import com.warehouse.common.WriteSupport;
 import com.warehouse.idempotency.IdempotencyService.StoredResponse;
 import org.springframework.stereotype.Service;
@@ -10,9 +11,11 @@ import org.springframework.stereotype.Service;
 @Service
 public class CancellationService {
 
+    private final BusinessMetrics metrics;
     private final CancellationTransaction transaction;
 
-    public CancellationService(CancellationTransaction transaction) {
+    public CancellationService(CancellationTransaction transaction, BusinessMetrics metrics) {
+        this.metrics = metrics;
         this.transaction = transaction;
     }
 
@@ -31,6 +34,6 @@ public class CancellationService {
         var canonical = new StringBuilder("POST\n/api/v1/orders/").append(orderId).append("/cancellations\n");
         quantities.forEach((item, quantity) -> canonical.append(item).append(':').append(quantity).append('\n'));
         String hash = WriteSupport.hash(canonical.toString());
-        return WriteSupport.retry(() -> transaction.cancel(customerId, orderId, key, hash, quantities));
+        return WriteSupport.retry(metrics, () -> transaction.cancel(customerId, orderId, key, hash, quantities));
     }
 }

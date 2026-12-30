@@ -87,7 +87,8 @@ class SecurityConfiguration {
                         .requestMatchers(HttpMethod.GET, "/api/v1/auth/me").hasAnyRole("CUSTOMER", "OPERATOR")
                         .requestMatchers("/api/v1/orders", "/api/v1/orders/**",
                                 "/api/v1/addresses", "/api/v1/addresses/**").hasRole("CUSTOMER")
-                        .requestMatchers("/api/v1/incoming-stocks/**", "/api/v1/shipments/**",
+                        .requestMatchers("/actuator/metrics", "/actuator/metrics/**",
+                                "/api/v1/incoming-stocks/**", "/api/v1/shipments/**",
                                 "/api/v1/return-items/**", "/api/v1/background-jobs/**").hasRole("OPERATOR")
                         .anyRequest().denyAll())
                 .build();

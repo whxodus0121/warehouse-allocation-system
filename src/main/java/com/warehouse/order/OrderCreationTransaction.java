@@ -14,6 +14,7 @@ import java.util.stream.Collectors;
 import com.warehouse.allocation.AllocationCandidateRepository;
 import com.warehouse.allocation.AllocationService;
 import com.warehouse.common.ApiException;
+import com.warehouse.common.BusinessMetrics;
 import com.warehouse.customer.CustomerService;
 import com.warehouse.idempotency.IdempotencyService;
 import com.warehouse.idempotency.IdempotencyService.StoredResponse;
@@ -30,6 +31,7 @@ public class OrderCreationTransaction {
 
     private static final String OPERATION = "CREATE_ORDER";
 
+    private final BusinessMetrics metrics;
     private final Clock clock;
     private final CustomerService customers;
     private final ProductService products;
@@ -43,7 +45,9 @@ public class OrderCreationTransaction {
 
     public OrderCreationTransaction(Clock clock, CustomerService customers, ProductService products,
             AllocationCandidateRepository candidates, AllocationService allocation, InventoryService inventory,
-            OrderRepository orders, ReservationService reservations, IdempotencyService idempotency, ObjectMapper json) {
+            OrderRepository orders, ReservationService reservations, IdempotencyService idempotency, ObjectMapper json,
+            BusinessMetrics metrics) {
+        this.metrics = metrics;
         this.clock = clock;
         this.customers = customers;
         this.products = products;
@@ -110,6 +114,8 @@ public class OrderCreationTransaction {
                 order.getDeliveryDeadline(), order.getTotalAmount(), available, responseItems);
         var stored = new StoredResponse(201, json.writeValueAsString(response), "/api/v1/orders/" + order.getId());
         idempotency.complete(actor, OPERATION, key, stored);
+        metrics.orderAfterCommit(responseItems.stream().allMatch(item -> item.shortageQuantity() == 0),
+                !reserved.isEmpty());
         return stored;
     }
 

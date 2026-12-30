@@ -334,6 +334,26 @@ class LocalFoundationTests {
         assertThat(get(ME, user.cookie).statusCode()).isEqualTo(200);
     }
 
+    @Test
+    void onlyOperatorsCanInspectLocalMetrics() throws Exception {
+        String path = "/actuator/metrics";
+        var customer = login("customer001", CUSTOMER_PASSWORD);
+        var operator = login("operator", OPERATOR_PASSWORD);
+        assertThat(get("/actuator/health", null).statusCode()).isEqualTo(200);
+        for (String url : new String[]{path, path + "/jvm.memory.used"}) {
+            assertThat(get(url, null).statusCode()).isEqualTo(401);
+            assertThat(get(url, customer.cookie).statusCode()).isEqualTo(403);
+            assertThat(get(url, operator.cookie).statusCode()).isEqualTo(200);
+        }
+        var names = get(path, operator.cookie).body();
+        assertThat(names).contains("http.server.requests", "jvm.memory.used", "jvm.gc.pause",
+                "process.cpu.usage", "hikaricp.connections.active", "hikaricp.connections.idle",
+                "hikaricp.connections.pending", "warehouse.reallocation.jobs");
+        for (String endpoint : new String[]{"env", "configprops", "heapdump"}) {
+            assertThat(get("/actuator/" + endpoint, operator.cookie).statusCode()).isEqualTo(403);
+        }
+    }
+
     private TestSession login(String name, String password) throws Exception {
         return TestSession.login(client, port, name, password);
     }

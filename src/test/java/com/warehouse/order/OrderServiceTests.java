@@ -11,6 +11,7 @@ import com.warehouse.allocation.AllocationCandidateRepository;
 import com.warehouse.allocation.AllocationService;
 import com.warehouse.allocation.AllocationService.Candidate;
 import com.warehouse.common.ApiException;
+import com.warehouse.common.BusinessMetrics;
 import com.warehouse.customer.CustomerService;
 import com.warehouse.idempotency.IdempotencyService.StoredResponse;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -33,7 +34,7 @@ class OrderServiceTests {
         var customers = mock(CustomerService.class);
         var candidates = mock(AllocationCandidateRepository.class);
         var transaction = mock(OrderCreationTransaction.class);
-        var service = new OrderService(customers, candidates, transaction);
+        var service = new OrderService(customers, candidates, transaction, mock(BusinessMetrics.class));
         var request = new CreateOrderRequest(1L, List.of(new CreateOrderRequest.Item(1L, 10)), explicit ? today : null);
         when(customers.findOwnedAddress(1L, 1L)).thenReturn(Optional.of(
                 new CustomerService.AddressSnapshot("Test", "TEST", "Test", null, "00000", "R")));

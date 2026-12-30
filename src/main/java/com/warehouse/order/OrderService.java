@@ -7,6 +7,7 @@ import java.util.List;
 import com.warehouse.allocation.AllocationCandidateRepository;
 import com.warehouse.allocation.AllocationService;
 import com.warehouse.common.ApiException;
+import com.warehouse.common.BusinessMetrics;
 import com.warehouse.common.WriteSupport;
 import com.warehouse.customer.CustomerService;
 import com.warehouse.idempotency.IdempotencyService.StoredResponse;
@@ -15,12 +16,14 @@ import org.springframework.stereotype.Service;
 @Service
 public class OrderService {
 
+    private final BusinessMetrics metrics;
     private final CustomerService customers;
     private final AllocationCandidateRepository candidates;
     private final OrderCreationTransaction transaction;
 
     public OrderService(CustomerService customers, AllocationCandidateRepository candidates,
-            OrderCreationTransaction transaction) {
+            OrderCreationTransaction transaction, BusinessMetrics metrics) {
+        this.metrics = metrics;
         this.customers = customers;
         this.candidates = candidates;
         this.transaction = transaction;
@@ -35,7 +38,7 @@ public class OrderService {
         var demands = items.stream().map(item -> new AllocationService.Demand(item.productId(), item.quantity())).toList();
         String hash = hash(request, items);
 
-        return WriteSupport.retry(() -> {
+        return WriteSupport.retry(metrics, () -> {
             CandidateSelection selection = collectCandidates(customerId, request, demands);
             return transaction.create(customerId, key, hash, request, demands, selection);
         });

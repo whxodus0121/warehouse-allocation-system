@@ -16,6 +16,7 @@ import com.warehouse.allocation.AllocationService.Candidate;
 import com.warehouse.allocation.AllocationService.Demand;
 import com.warehouse.allocation.AllocationService.Plan;
 import com.warehouse.common.ApiException;
+import com.warehouse.common.BusinessMetrics;
 import com.warehouse.customer.CustomerService;
 import com.warehouse.idempotency.IdempotencyService;
 import com.warehouse.idempotency.IdempotencyService.StoredResponse;
@@ -119,9 +120,9 @@ public class LockTrial implements TransactionExecutionListener {
 
     @Bean @Primary
     OrderService measuredOrders(CustomerService customers, AllocationCandidateRepository candidates,
-            OrderCreationTransaction transaction) {
+            OrderCreationTransaction transaction, BusinessMetrics metrics) {
         // Boot registers TransactionExecutionListener beans on the transaction manager.
-        return new OrderService(customers, candidates, transaction) {
+        return new OrderService(customers, candidates, transaction, metrics) {
             @Override public StoredResponse create(long customer, String key, CreateOrderRequest request) {
                 var trace = new Trace();
                 current.set(trace);
@@ -203,8 +204,9 @@ public class LockTrial implements TransactionExecutionListener {
 
         TrialOrderCreationTransaction(LockTrial trial, Clock clock, CustomerService customers, ProductService products,
                 AllocationCandidateRepository candidates, AllocationService allocation, InventoryService inventory,
-                OrderRepository orders, ReservationService reservations, IdempotencyService idempotency, ObjectMapper json) {
-            super(clock, customers, products, candidates, allocation, inventory, orders, reservations, idempotency, json);
+                OrderRepository orders, ReservationService reservations, IdempotencyService idempotency, ObjectMapper json,
+                BusinessMetrics metrics) {
+            super(clock, customers, products, candidates, allocation, inventory, orders, reservations, idempotency, json, metrics);
             this.trial = trial;
             this.clock = clock;
             this.candidates = candidates;

@@ -67,6 +67,29 @@ Invoke-RestMethod "$base/api/v1/auth/me" -WebSession $authSession
 
 서버 메모리 세션과 공유 비밀번호는 로컬 테스트 전용이다. HTTP Basic은 비활성화했다. `local` 프로필은 기본적으로 루프백 주소에서 실행된다. 기본 프로필에서는 개발 계정과 인증 확인 API가 비활성화되고 health 외 보호 경로는 차단된다. 운영 DB와 개발 DB를 분리한다.
 
+### 운영자 지표 조회
+
+`/actuator/health`는 공개한다. `local` 프로필에서만 운영자 세션으로 아래 GET 요청을 보낼 수 있다. 위 로그인 예시에서 계정을 `operator`로 바꾸고 운영자 비밀번호를 사용한다. 기본 프로필에서는 metrics를 공개하지 않는다.
+
+```powershell
+Invoke-RestMethod "$base/actuator/metrics" -WebSession $authSession
+Invoke-RestMethod "$base/actuator/metrics/http.server.requests?tag=status:201" -WebSession $authSession
+Invoke-RestMethod "$base/actuator/metrics/warehouse.orders.created?tag=allocation:full" -WebSession $authSession
+Invoke-RestMethod "$base/actuator/metrics/warehouse.transaction.retries?tag=event:attempt" -WebSession $authSession
+Invoke-RestMethod "$base/actuator/metrics/warehouse.reallocation.jobs?tag=status:PENDING" -WebSession $authSession
+```
+
+| 지표 | 해석 |
+|---|---|
+| `http.server.requests` | URI 패턴·메서드·상태 코드별 요청 수, 누적 시간 및 최대 시간 |
+| `jvm.memory.used`, `jvm.gc.pause`, `process.cpu.usage` | 메모리 사용량, GC 일시 정지, JVM 프로세스 CPU 사용률 |
+| `hikaricp.connections.active`, `.idle`, `.pending` | 대여 중·유휴 연결 수와 연결 대기 요청 수 |
+| `warehouse.orders.created` | 신규 주문 커밋 시 실제 확보량 기준으로 full·partial·empty 중 하나를 증가 |
+| `warehouse.transaction.retries` | attempt는 최초 호출 이후 추가 실행 횟수, exhausted는 재시도 한도 소진 요청 수 |
+| `warehouse.reallocation.jobs` | DB의 PENDING·FAILED 건수. 조회 시 집계하고 최대 5초간 재사용 |
+
+카운터와 일부 JVM 지표는 첫 이벤트 후 나타난다. JVM을 재시작하면 메모리 카운터가 초기화된다. [집계 방식과 한계](docs/design/api-transaction-design.md)를 참고한다.
+
 ### 주문 생성 요청
 
 고객 계정으로 위에서 발급받은 CSRF 토큰과 세션을 사용한다. 새 개발 DB에서 `customer001`의 배송지 ID는 1이다.
@@ -216,7 +239,7 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8080/api/v1/incoming-stocks/$incomingId
 
 ### 검증 결과
 
-PostgreSQL 18.7 Testcontainers 기반 일반 회귀 테스트는 XML 24개 기준 **228건 통과, 실패·오류·건너뜀 각 0건**이다. 기존 223건에 세션 보안과 반복 주문 시 인증 비용 검증 5건을 추가했다. 별도 `lockTrialTest`에서 선택적 잠금의 경합·원복·멱등성 등 **10건**도 통과했다. `build compileBenchmarkJava lockTrialTest --rerun-tasks`로 두 범위를 함께 검증하며 부하 실험은 자동 실행하지 않는다.
+PostgreSQL 18.7 Testcontainers를 사용한 로컬 검증에서 일반 테스트 **234건**, 선택적 잠금 **10건**, [실제 장애 복구](docs/design/fault-recovery.md) **5건**이 통과했다. 총 249건에서 실패·오류·건너뜀은 0건이다. 기존 243건에 모니터링 테스트 6건을 추가했다.
 
 | 테스트 | 건수 | 확인한 내용 |
 | --- | ---: | --- |
@@ -225,17 +248,18 @@ PostgreSQL 18.7 Testcontainers 기반 일반 회귀 테스트는 XML 24개 기�
 | [입고 시각](src/test/java/com/warehouse/IncomingScheduleTests.java) | 2 | 검수·준비·배송 마감 경계와 날짜별 중복 방지 |
 | [정상·부족 입고](src/test/java/com/warehouse/ReceiptIntegrationTests.java) | 24 | 실제 운영자 HTTP, 결제 우선 배분·예약 분리·용량 반환, 장애 복구 |
 | [입고 경쟁](src/test/java/com/warehouse/IncomingConcurrencyTests.java) | 22 | 동시 예약, 중복 입고, 입고 분기 재시도·신규 주문·결제·만료·작업자 경합 |
-| [재할당 복구](src/test/java/com/warehouse/ReallocationIntegrationTests.java) | 19 | V3 → V4 결과 보존·원센터 보호·복구 순위·복수 센터·납기·오류와 재발견 |
+| [재할당 복구](src/test/java/com/warehouse/ReallocationIntegrationTests.java) | 20 | V3 → V4 결과 보존·원센터 보호·복구 순위·복수 센터·납기·오류와 재발견 |
 | [자동 재할당](src/test/java/com/warehouse/AutomaticReallocationTests.java) | 1 | 만료 스케줄러가 꺼진 상태에서 실제 주기 실행 |
 | [데이터 접근](src/test/java/com/warehouse/DatabaseIntegrationTests.java) | 14 | 주문 저장·재조회, 재고·용량 조건부 변경, 중복·수량·외래키·예약 출처 등 제약조건 |
 | [HTTP 상태 확인](src/test/java/com/warehouse/WarehouseApplicationTests.java) | 2 | 실제 서버 HTTP 200 및 UP, 로컬 프로필 외 인증 확인 경로 차단 |
-| [개발 기반](src/test/java/com/warehouse/LocalFoundationTests.java) | 13 | 초기 데이터·권역·날짜, 재마이그레이션, V1.1 → V2 → V3 → V4 업그레이드와 기존 데이터 보호, 계정 매핑·해시, 실제 HTTP 인증·역할·CSRF |
+| [업무 지표](src/test/java/com/warehouse/BusinessMetricsTests.java) | 2 | 재시도 한도 소진 및 계측 실패 격리 |
+| [개발 기반](src/test/java/com/warehouse/LocalFoundationTests.java) | 14 | 초기 데이터·권역·날짜, 재마이그레이션, V1.1 → V2 → V3 → V4 업그레이드와 기존 데이터 보호, 계정 매핑·해시, 실제 HTTP 인증·역할·CSRF |
 | [기본 할당 계산](src/test/java/com/warehouse/AllocationServiceTests.java) | 14 | 20km 동점, 권역 우선, 출고 마감, 날짜 간 재고 중복 방지, 상품 순위, 비용·기한 비교 |
 | [모의 결제 통합](src/test/java/com/warehouse/PaymentIntegrationTests.java) | 28 | 재할당, 분할, 용량, 멱등성, 실패 원복과 재시도 |
 | [결제 시각과 자동 만료](src/test/java/com/warehouse/PaymentTimingTests.java) | 4 | 실제 잠금 대기와 만료 선점 양방향 경쟁 |
 | [결제 경계](src/test/java/com/warehouse/order/PaymentBoundaryTests.java) | 1 | 고정 시각으로 만료 직전·동일·직후 비교 |
 | [출고 계획](src/test/java/com/warehouse/PaymentPlannerTests.java) | 7 | 준비 시간과 납기, 합배송과 분할 비용, 재고·용량 공유 |
-| [주문·결제·취소·배송 HTTP 및 주문 경쟁](src/test/java/com/warehouse/OrderIntegrationTests.java) | 24 | 주문·실물 예약, HTTP 권한 및 입력, 멱등 응답, 경쟁·롤백, 배송 옵션 비교, 실제 잠금 후 기한 선택과 만료 후 재전송 |
+| [주문·결제·취소·배송 HTTP 및 주문 경쟁](src/test/java/com/warehouse/OrderIntegrationTests.java) | 26 | 주문·실물 예약, HTTP 권한 및 입력, 멱등 응답, 경쟁·롤백, 배송 옵션 비교, 실제 잠금 후 기한 선택과 만료 후 재전송 |
 | [취소와 배송](src/test/java/com/warehouse/FulfillmentIntegrationTests.java) | 13 | 혼합 예약 취소, 분할 출고, 배송 완료 판정, SHIPPING 중 부족 입고와 복구 |
 | [취소와 배송 경합](src/test/java/com/warehouse/FulfillmentConcurrencyTests.java) | 15 | 출고일 불일치와 롤백, 잠금 대기 후 시각 확인, 익일 배송 완료, 중복 요청, 응답 저장 장애와 재시도 |
 | [출고일 경계](src/test/java/com/warehouse/shipment/DispatchDateTests.java) | 1 | 서울 자정 직전과 정각, 다음 날 출고 거부 |

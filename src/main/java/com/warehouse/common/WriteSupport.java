@@ -14,13 +14,17 @@ public final class WriteSupport {
 
     private WriteSupport() {}
 
-    public static StoredResponse retry(Supplier<StoredResponse> write) {
+    public static StoredResponse retry(BusinessMetrics metrics, Supplier<StoredResponse> write) {
         for (int attempt = 0; ; attempt++) {
+            if (attempt > 0) metrics.retry();
             try {
                 return write.get();
             } catch (RuntimeException failure) {
                 if (!retryable(failure)) throw failure;
-                if (attempt == 2) throw ApiException.temporary();
+                if (attempt == 2) {
+                    metrics.exhausted();
+                    throw ApiException.temporary();
+                }
                 // Retry only after the transactional proxy has rolled back the previous attempt.
                 try {
                     Thread.sleep(ThreadLocalRandom.current().nextLong(10, 41));

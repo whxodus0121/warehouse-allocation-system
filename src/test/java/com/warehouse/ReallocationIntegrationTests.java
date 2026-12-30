@@ -33,6 +33,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
         properties = {"server.address=127.0.0.1", "warehouse.expiration.enabled=false"})
 class ReallocationIntegrationTests {
 
+    @Autowired io.micrometer.core.instrument.MeterRegistry meters;
     @Autowired JdbcClient jdbc;
     @Autowired ObjectMapper json;
     @Autowired OrderService orders;
@@ -512,6 +513,19 @@ class ReallocationIntegrationTests {
                 SELECT ?,id,?,?,statement_timestamp(),timestamptz '2025-01-01 00:00:00+00' FROM lot
                 RETURNING id
                 """, warehouse,product,quantity,item,quantity,status);
+    }
+
+    @Test
+    void jobGaugesReflectCommittedStates() {
+        var job = shortage(3, 1, false);
+        var pending = meters.get("warehouse.reallocation.jobs").tag("status", "PENDING").gauge();
+        var failed = meters.get("warehouse.reallocation.jobs").tag("status", "FAILED").gauge();
+        assertThat(pending.value()).isEqualTo(1);
+        assertThat(failed.value()).isZero();
+        jdbc.sql("UPDATE reallocation_jobs SET status='FAILED', completed_at=clock_timestamp() WHERE id=?")
+                .param(job.job()).update();
+        org.awaitility.Awaitility.await().atMost(java.time.Duration.ofSeconds(10))
+                .until(() -> pending.value() == 0 && failed.value() == 1);
     }
 
     private record Shortage(long job, long reservation, long order) {}

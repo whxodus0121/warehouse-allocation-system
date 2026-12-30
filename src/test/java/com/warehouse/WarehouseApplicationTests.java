@@ -45,6 +45,8 @@ class WarehouseApplicationTests {
 
         try (HttpClient client = HttpClient.newHttpClient()) {
             assertEquals(401, client.send(request, HttpResponse.BodyHandlers.ofString()).statusCode());
+            var metrics = HttpRequest.newBuilder(request.uri().resolve("/actuator/metrics")).GET().build();
+            assertEquals(401, client.send(metrics, HttpResponse.BodyHandlers.ofString()).statusCode());
             var csrf = HttpRequest.newBuilder(request.uri().resolve("/csrf")).GET().build();
             assertEquals(401, client.send(csrf, HttpResponse.BodyHandlers.ofString()).statusCode());
             for (String action : new String[]{"login", "logout"}) {

@@ -16,3 +16,9 @@ warehouse:
   local:
     customer-password: ${DEV_CUSTOMER_PASSWORD}
     operator-password: ${DEV_OPERATOR_PASSWORD}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,metrics

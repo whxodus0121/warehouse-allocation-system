@@ -59,6 +59,8 @@ class OrderIntegrationTests {
     private static final String CUSTOMER_PASSWORD = UUID.randomUUID().toString();
     private static final String OPERATOR_PASSWORD = UUID.randomUUID().toString();
 
+    @Autowired io.micrometer.core.instrument.MeterRegistry meters;
+    @Autowired org.springframework.transaction.PlatformTransactionManager manager;
     @Autowired JdbcClient jdbc;
     @Autowired DataSource dataSource;
     @Autowired OrderService orders;
@@ -842,6 +844,41 @@ class OrderIntegrationTests {
             assertThat(post(key(), request(product, 1), customer, true).statusCode()).isEqualTo(201);
         }
         assertThat(encoder.checks.get()).isOne();
+    }
+
+    private double createdCount(String allocation) {
+        var counter = meters.find("warehouse.orders.created").tag("allocation", allocation).counter();
+        return counter == null ? 0 : counter.count();
+    }
+
+    @Test
+    void countsActualAllocationOncePerCommittedOrder() throws Exception {
+        double full = createdCount("full");
+        double partial = createdCount("partial");
+        double empty = createdCount("empty");
+        String key = key();
+        var request = request(product, 29);
+        var original = created(post(key, request, customer, true));
+        assertThat(created(post(key, request, customer, true))).isEqualTo(original);
+        assertItem(created(post(key(), request(product, 2), customer, true)), 2, 1, 1);
+        assertItem(created(post(key(), request(product, 1), customer, true)), 1, 0, 1);
+        assertThat(createdCount("full")).isEqualTo(full + 1);
+        assertThat(createdCount("partial")).isEqualTo(partial + 1);
+        assertThat(createdCount("empty")).isEqualTo(empty + 1);
+    }
+
+    @Test
+    void rolledBackOrderDoesNotIncrementMetrics() {
+        double before = createdCount("full");
+        String key = key();
+        new org.springframework.transaction.support.TransactionTemplate(manager).executeWithoutResult(status -> {
+            assertThat(orders.create(1, key, request(product, 1)).status()).isEqualTo(201);
+            assertThat(createdCount("full")).isEqualTo(before);
+            status.setRollbackOnly();
+        });
+        assertThat(createdCount("full")).isEqualTo(before);
+        assertThat(keyCount(key)).isZero();
+        assertThat(reserved(inventory)).isZero();
     }
 
     static class CountingEncoder implements PasswordEncoder {
