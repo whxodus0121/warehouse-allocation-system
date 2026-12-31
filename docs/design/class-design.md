@@ -2,65 +2,53 @@
 
 > **후속 결정** · 현재 만료 시간은 10분이다. 단일 센터안과 그리디안을 비교하고 묶음 후 예상 출고 건수로 평가한다. 이 문서의 초안과 충돌할 경우 [3-8~3-10 최신 기준](allocation-recovery-test-plan.md)을 적용한다.
 
-> 작성일: 2026-12-14 | 단계: 3-1~3-3 기본 상세 설계 | 상태: 설계 합의, 구현 및 검증 전
+> 상세 설계 3-1~3-3 · 현재 클래스와 초기 설계 대안(D-01~14)을 구분한다.
 
 ## 1. 범위와 설계 원칙
 
-이 문서는 기존 비즈니스 의사결정(BD-01~12)을 Java/Spring Boot 모듈 및 클래스의 책임으로 구체화한다. 기존 기획 문서를 대체하지 않으며, 아래에서 구체화한 정책은 이후 DB·상태·API·트랜잭션·알고리즘 설계의 입력이다. 실제 코드, 성능 수치, 검증 결과를 보고하는 문서가 아니다. 필드와 메서드명은 설계 수준의 예시이며 타입·제약·시그니처는 후속 단계에서 확정한다.
+모듈별 표는 핵심 데이터와 책임을 요약한다. 필드 타입과 메서드 시그니처는 [실제 소스](../../src/main/java/com/warehouse)를 참조한다.
 
 - 모듈러 모놀리식: 하나의 Spring Boot 애플리케이션과 PostgreSQL을 사용한다. 기능별 패키지로 책임을 나누되 초기부터 마이크로서비스나 메시지 브로커를 도입하지 않는다.
-- 모듈 외부에서는 공개 서비스와 필요한 입력·출력 데이터 계약을 사용한다. 다른 모듈의 내부 Repository나 변경 가능한 JPA 엔티티에 직접 접근하지 않는다.
+- 조율 계층에서 필요한 다른 패키지의 서비스와 저장소를 사용한다. 패키지 경계는 별도 빌드 모듈로 강제하지 않는다.
 - 도메인 객체는 자신의 상태와 불변조건을 관리한다. 서비스는 여러 객체·모듈에 걸친 업무를 조율하고 Repository는 저장·조회 및 SQL 실행을 담당한다.
-- JPA를 일반적인 객체 저장에 활용하되 실물·예정 재고의 원자적인 수량 변경은 Spring JDBC를 사용한다. 같은 재고 데이터의 조회도 JDBC로 통일한다. 두 기술을 사용하는 작업의 트랜잭션은 동일 DataSource 및 호환되는 트랜잭션 구성으로 묶는다(구현 시 검증).
+- JPA를 일반적인 객체 저장에 활용하되 실물·예정 재고의 원자적인 수량 변경은 Spring JDBC를 사용한다. 같은 재고 데이터의 조회도 JDBC로 통일한다. 두 기술을 사용하는 작업의 트랜잭션은 동일 DataSource 및 호환되는 트랜잭션 구성으로 묶는다.
 - 할당 계획은 계산 결과이며 예약은 실제 확보된 업무 상태다. 계산의 최적성은 비용과 균형을 맞추되 정합성은 타협하지 않는다.
 
 ## 2. 패키지 구조와 호출 방향
 
-```text
-src/main/java/com/warehouse/
-  WarehouseApplication.java
-  customer/
-  product/
-  warehouse/
-  inventory/
-  order/
-  reservation/
-  allocation/
-  shipment/
-  common/
-src/main/resources/
-  application.yml
-  db/migration/
-src/test/java/com/warehouse/
-docs/
-```
-
-규모가 큰 모듈에 한해서 `controller`, `service`, `repository`, `domain`, `dto` 하위 패키지를 사용한다. 단순한 모듈은 평평하게 유지한다. `allocation`은 DB·HTTP에 의존하지 않는 계산 모듈이다. `common`에는 공통 오류 처리 등 비즈니스와 무관한 요소만 둔다. 공개 DTO는 책임을 가진 모듈에 둔다.
+`com.warehouse` 아래에서 `auth`는 세션과 권한, `common`은 오류·재시도·지표, `idempotency`는 요청 선점과 응답 재사용을 담당한다. `customer`와 `product`는 배송지와 상품을 조회한다. 나머지 패키지의 핵심 호출은 아래와 같다. 화살표는 실행 경로를 나타내며 공통 처리와 일부 저장소는 생략했다.
 
 ```mermaid
 flowchart TD
-    O[OrderService] --> C[CustomerService]
-    O --> P[ProductService]
-    O --> A[AllocationService]
-    A --> S[WarehouseScorer]
-    O --> W[WarehouseService]
-    O --> I[InventoryService: 조회]
-    O --> R[ReservationService]
-    R --> I
-    O --> H[ShipmentService]
+    OrderController --> OrderService --> OrderCreationTransaction
+    OrderCreationTransaction --> AllocationCandidateRepository
+    OrderCreationTransaction --> AllocationService
+    OrderCreationTransaction --> OrderRepository
+    OrderCreationTransaction --> ReservationService --> InventoryService
+    PaymentController --> PaymentService --> PaymentTransaction
+    PaymentTransaction --> PaymentPlanner
+    PaymentTransaction --> WarehouseCapacityRepository
+    PaymentTransaction --> MockPaymentProcessor
+    CancellationController --> CancellationService --> CancellationTransaction
+    OrderExpirationScheduler --> OrderExpirationTransaction
+    ReceiptController --> ReceiptService --> ReceiptTransaction
+    ReceiptTransaction --> ReceiptRepository
+    ReceiptTransaction --> ShortReceiptRepository
+    ReallocationScheduler --> ReallocationTransaction
+    ShipmentController --> ShipmentService --> ShipmentTransaction --> ShipmentOperations
 ```
 
-`OrderService`가 주문 관련 유스케이스를 조율한다. 배송 완료, 예약 만료, 입고에 따른 재할당 등 여러 모듈의 상태가 바뀌는 흐름은 상위 조율 경로에서 처리한다. 하위 서비스가 `OrderService`를 역호출하지 않도록 한다. 현재 주문 만료는 OrderExpirationScheduler가 OrderExpirationTransaction의 주문별 거래를 호출한다. 입고는 inventory, 출고와 배송 완료는 shipment에서 처리한다. 위 다이어그램은 주된 호출 방향이며 모든 메서드 호출이 확정된 것은 아니다.
+`order`에서 생성·결제·취소·만료를 각각 다른 거래로 처리한다. `allocation`은 후보 조회와 계획 계산을 분리한다. `inventory`에서 입고와 복구를 처리하고 `reservation`은 확보 출처와 이력을, `warehouse`는 배송 권역과 날짜별 용량을, `shipment`는 실제 출고와 배송 완료를 다룬다.
 
 ## 3. Order 모듈
 
 | 클래스 | 책임 및 주요 데이터 |
 |---|---|
 | `Order` | id, customerId, status, createdAt, expiresAt, deliveryDeadline, shippingAddress, items, totalAmount |
-| `OrderItem` | id, productId, productName, unitPrice, quantity |
+| `OrderItem` | id, productId, productName, unitPrice, quantity, cancelledQuantity |
 | `ShippingAddress` | recipientName, phoneNumber, address, detailAddress, postalCode |
-| `OrderStatus` | 주문의 업무 상태(상세 전이는 3-5에서 확정) |
-| `OrderService` | 주문 생성·결제 확정·만료·취소·배송 상태 조율 |
+| `Order.Status` | [주문 상태와 전이](db-state-design.md) |
+| `OrderService` | 주문 생성 입력 정규화, 후보 ID 수집과 쓰기 거래 재시도 |
 | `OrderRepository` | Order와 OrderItem의 저장·조회 |
 
 ### D-01. 주문을 관리 단위로 묶기
@@ -90,8 +78,8 @@ OrderItem에는 독립 ID를 사용하고 `UNIQUE(order_id, product_id)`로 동�
 |---|---|
 | `Inventory` | id, warehouseId, productId, physicalQuantity, reservedQuantity |
 | `IncomingStock` | id, warehouseId, productId, expectedQuantity, reservedQuantity, expectedArrivalAt, status |
-| `IncomingStatus` | 입고 예정·완료·지연·취소 등 상태 후보 |
-| `InventoryService` | 조회·예약·해제·입고·출고 수량 변경 요청 검증 |
+| `IncomingStock.Status` | 입고 건 상태 |
+| `InventoryService` | 주문 시 후보 잠금 및 예약량 변경 |
 | `InventoryRepository` | 실물 재고 조회 및 원자적 변경 SQL |
 | `IncomingStockRepository` | 입고 건 조회 및 원자적 변경 SQL |
 
@@ -107,7 +95,7 @@ OrderItem에는 독립 ID를 사용하고 `UNIQUE(order_id, product_id)`로 동�
 | 예약 상품 출고 | -q | -q |
 | 일반 입고 | +q | 유지 |
 
-정상 실물 재고의 불변조건: `0 <= reservedQuantity <= physicalQuantity`. 수량은 양수여야 하며 DB 제약도 적용할 예정이다. 출고·해제는 해당 예약의 상태 전이와 함께 처리하여 다른 고객의 예약을 차감하거나 중복 차감하지 않도록 한다.
+정상 실물 재고의 불변조건: `0 <= reservedQuantity <= physicalQuantity`. 예약 한 건의 수량은 양수이며 DB 제약을 적용한다. 출고·해제는 해당 예약의 상태 전이와 함께 처리하여 다른 고객의 예약을 차감하거나 중복 차감하지 않도록 한다.
 
 ### D-05. 재고 변경의 원자성 및 데이터 접근 방식
 
@@ -139,8 +127,8 @@ InventoryService는 업무적 성공·실패를 판정하고 Repository는 SQL�
 | 클래스 | 책임 및 주요 데이터 |
 |---|---|
 | `Reservation` | id, orderItemId, inventoryId, incomingStockId, quantity, status, createdAt, priorityAt, shipmentId(선택적) |
-| `ReservationStatus` | 임시·확정·해제·재할당·출고 등 상태 후보 |
-| `ReservationService` | 예약 생성·확정·해제 및 재할당 업무 |
+| `Reservation.Status` | 임시·확정·부족·출고 및 이력 상태 |
+| `ReservationService` | 주문 시 출처별 수량 확보 및 임시 예약 저장 |
 | `ReservationRepository` | 예약 저장 및 조회 |
 
 ### D-07. 예약 모델 통합
@@ -166,22 +154,20 @@ InventoryService는 업무적 성공·실패를 판정하고 Repository는 SQL�
 | 클래스 | 책임 |
 |---|---|
 | `AllocationService` | 후보 필터링, 단일 센터 탐색, 부분 할당 계획 |
-| `WarehouseScorer` | 거리·잔여 재고·지역 수요·안전재고·용량 사용률 평가 |
-| `AllocationContext` | 주문 요구, 센터·재고·입고·용량·거리 등 필요한 입력 데이터 |
-| `Allocation` | 전체 계산 결과 및 미충족 수량을 표현하는 계획(구체 필드는 후속 정의) |
-| `AllocationItem` | 주문 상품, 재고 출처, 센터, 확보 예정 수량 등 계산 단위 |
+| `AllocationCandidateRepository` | 재고 후보와 배송 조건 조회 |
+| `AllocationService.Demand`, `Candidate` | 상품별 수요와 후보 입력 |
+| `AllocationService.Plan`, `Allocation` | 전체 계획 및 출처별 배정 |
+| `PaymentPlanner` | 결제 시 유효한 확보분을 유지하며 부족분과 용량 재검토 |
 
 ### D-10. 계산과 실제 확보를 분리
 
-AllocationService는 전달받은 입력으로 계산하고 저장소나 다른 업무 서비스에 직접 접근하지 않는다. AllocationContext로 관련 입력을 묶으며, allocation 모듈이 order 내부 엔티티에 의존하지 않는 계약을 사용한다. 계획은 메모리에만 존재하고 예약에 성공한 결과만 DB에 남긴다. 다른 요청으로 재고가 변할 수 있으므로 실제 확보 시 조건을 재검증한다.
+AllocationService는 전달받은 입력으로 계산하고 저장소나 다른 업무 서비스에 직접 접근하지 않는다. 수요와 후보 목록을 전달하며, allocation 모듈이 order 내부 엔티티에 의존하지 않는 계약을 사용한다. 계획은 메모리에만 존재하고 예약에 성공한 결과만 DB에 남긴다. 다른 요청으로 재고가 변할 수 있으므로 실제 확보 시 조건을 재검증한다.
 
 대안은 allocations 테이블에 계산 계획을 저장하는 것이다. 장애 후 계획을 재사용할 수 있지만 오래된 계획을 복원할 위험과 관리 비용이 있다. 이미 커밋된 예약은 복구해야 할 권한이므로 영속화하고, 확보하지 못한 계획은 최신 데이터로 재계산한다. Outbox는 커밋된 업무의 후속 이벤트 누락을 방지할 필요가 있을 때 사용하는 별개 패턴이다. 현재 외부 브로커 또는 Outbox 도입을 확정하지 않았다.
 
 ### D-11. 필수 제약과 점수, 탐색 알고리즘
 
-가용 수량, 납기 충족, 출고 가능 용량은 필수 제약이다. 거리, 수요 대비 잔여 재고, 안전재고, 높은 용량 사용률은 평가 항목이다. 개별 센터에 주문 전체 수량이 부족해도 부분 할당이 가능한 경우 후보로 유지한다. 안전재고는 페널티이지 금지 조건이 아니다.
-
-기본 전략은 SKU 기준 후보 탐색 → 필수 조건 필터 → 단일 센터에서 전체 주문을 충족할 수 있는 후보 우선 평가 → 불가능하면 센터 점수 기반 부분 할당 → 납기 충족 가능한 예정 재고 고려 → 부족분 안내이다. 현재 재고 우선과 단일 센터 우선 간 충돌의 정확한 순서, 스코어 가중치, 부분 할당 순서·점수 갱신은 3-8에서 결정한다. 센터 수 감소를 우선하되 모든 조합의 전역 최적해를 보장하지 않는다.
+권역, 납기, 보호량을 반영한 가용량과 출고 용량을 확인한다. 단일 센터안과 여러 센터를 조합한 안을 비교한다. 확보 수량과 완전 확보 상품 수를 먼저 보고 거리 합에 추가 출고당 20km를 더한 비용을 비교한다. 수요 예측과 안전재고 감점은 [확장 아이디어](allocation-recovery-test-plan.md)다.
 
 - 대안: 거리/점수만으로 순차 선택, 또는 복수 센터 조합 전수·최적화 탐색.
 - 선택 이유: 일반적인 단일 센터 충족 경로를 단순하게 유지하고 복잡한 경우에도 정상 대응한다.
@@ -192,14 +178,13 @@ AllocationService는 전달받은 입력으로 계산하고 저장소나 다른 
 | 클래스 | 책임 및 주요 데이터 |
 |---|---|
 | `Warehouse` | id, name, region, dailyCapacity(기본 설정값 후보) |
-| `WarehouseCapacity` | warehouseId, date, capacity, reservedCapacity |
-| `WarehouseService` | 센터 정보·용량 조회 및 확보·해제 |
+| `WarehouseCapacity` | warehouseId, capacityDate, capacity, allocatedCapacity |
 | `WarehouseRepository` | 센터 정보 저장·조회 |
 | `WarehouseCapacityRepository` | 날짜별 용량 조회 및 조건부 UPDATE |
 
 ### D-12. 날짜별 용량 및 확보 시점
 
-센터·출고일별 용량 레코드를 관리하고 `UNIQUE(warehouse_id, date)`를 적용한다. 현재 사용량을 자정 초기화하는 대안은 미래 출고 일정과 과거 기록을 표현하기 어렵다. 임시 예약에서는 출고 가능 여부만 조회하고 결제 확정에서 실제 용량을 원자적으로 확보한다. 조회만으로 용량을 보장할 수는 없다.
+센터·출고일별 용량 레코드를 관리하고 `UNIQUE(warehouse_id, capacity_date)`를 적용한다. 현재 사용량을 자정 초기화하는 대안은 미래 출고 일정과 과거 기록을 표현하기 어렵다. 임시 예약에서는 출고 가능 여부만 조회하고 결제 확정에서 실제 용량을 원자적으로 확보한다. 조회만으로 용량을 보장할 수는 없다.
 
 결제 시 기존 배정을 우선하고 부족 수량만 적격 센터 여러 곳에 나눌 수 있다. 후보 순위는 확정 권한이 아니며 최신 정보 재검증이 필요하다. 전량을 확보할 수 없으면 원래 예약과 만료 시각을 유지하고 재확인을 안내한다. 고객의 동의 없이 배송 조건을 변경하거나 결제를 확정하지 않는다. 대체 예약과 용량의 확보 전에 기존 재고 권한을 해제하지 않는다(원자적 교체). 외부 결제는 초기 모의 처리 범위이며 실제 PG의 승인·취소·보상 흐름은 별도 문제다.
 
@@ -210,15 +195,15 @@ AllocationService는 전달받은 입력으로 계산하고 저장소나 다른 
 | 클래스 | 책임 및 주요 데이터 |
 |---|---|
 | `Shipment` | id, orderId, warehouseId, 출고 일정, status, 출고·도착 시각 |
-| `ShipmentStatus` | 배송 상태(상세 전이 미정) |
-| `ShipmentService` | 배송 생성·출고·배송 완료 |
+| `Shipment.Status` | 준비·출고·배송 완료·취소 등 |
+| `ShipmentService` | 출고·배송 완료 요청 조율 |
 | `ShipmentRepository` | 배송 정보 저장 및 조회 |
 
 ### D-13. 배송 단위와 예약 연결
 
 하나의 주문이 여러 센터를 사용하면 센터별 출고 단위로 Shipment를 생성한다. 동일 센터에서도 배송 기한에 따라 출고 단위가 복수일 수 있다. 가능한 한 묶음 출고한다(BD-10). Shipment에는 여러 Reservation이 연결될 수 있고, Reservation에는 최대 하나의 shipmentId가 있다. 별도 ShipmentItem은 만들지 않는다. 예약에 이미 상품·수량·재고 출처가 있으므로 중복 모델을 줄일 수 있다.
 
-하나의 Reservation을 여러 배송에 걸쳐 부분 출고하는 기능은 기본 모델에서 지원하지 않는다. 현재의 분할 배송은 서로 다른 Reservation을 묶거나 나누는 범위다. 입고 수량 부족이나 고객의 부분 취소에 따른 수량 분리 방법은 상태 및 재할당 설계에서 확정한다. 출고된 예약의 수량을 임의 변경하지 않는다. 하나의 Shipment에 연결되는 예약의 주문과 센터가 일치해야 한다.
+하나의 Reservation을 여러 배송에 걸쳐 부분 출고하는 기능은 기본 모델에서 지원하지 않는다. 현재의 분할 배송은 서로 다른 Reservation을 묶거나 나누는 범위다. 입고 부족이나 부분 취소로 수량을 분리하면 기존 예약을 SUPERSEDED로 종료하고 분리한 행에 기존 우선 시각을 유지한다. 출고된 예약의 수량을 임의 변경하지 않는다. 하나의 Shipment에 연결되는 예약의 주문과 센터가 일치해야 한다.
 
 `CancellationTransaction`과 `ShipmentTransaction`은 READ COMMITTED에서 멱등 키 확보 후 주문을 먼저 잠근다. 같은 주문의 분할 배송은 서로 기다리지만 취소와 동시 완료가 서로의 결과를 놓치지 않는다. 상품 → 예정 재고 → 실물 → 용량 → 예약 → 배송 → 복구 작업 순으로 필요한 행만 ID순으로 잠근다. 정상 입고가 출처를 바꿀 수 있어 예정 재고 잠금 뒤 실물 ID를 다시 읽고 대상 불일치 시 거래를 재시도한다.
 
@@ -232,7 +217,7 @@ AllocationService는 전달받은 입력으로 계산하고 저장소나 다른 
 |---|---|
 | `Customer`, `CustomerAddress` | 고객 및 등록 배송지 정보 |
 | `CustomerService`, `CustomerRepository` | 고객 및 배송지 조회·관리 |
-| `Product`, `ProductStatus` | 상품 ID, 이름, 가격, 판매 상태 |
+| `Product`, `Product.Status` | 상품 ID, 이름, 가격, 판매 상태 |
 | `ProductService`, `ProductRepository` | 상품 조회 및 판매 상태 관리 |
 
 ### D-14. 판매 중단과 삭제의 구분
@@ -241,7 +226,7 @@ AllocationService는 전달받은 입력으로 계산하고 저장소나 다른 
 
 ## 10. 정합성 검증 계획
 
-아래는 구현 전 인수 조건이다. 실제 테스트는 수행하지 않았다.
+아래는 설계 당시의 인수 조건이다. [검증 기록](allocation-recovery-test-plan.md)과 [실제 장애 복구 결과](fault-recovery.md)에서 실행 범위를 구분한다.
 
 | 시나리오 | 기대 결과 |
 |---|---|
@@ -259,14 +244,6 @@ AllocationService는 전달받은 입력으로 계산하고 저장소나 다른 
 | 상품명·가격·기본 주소 변경/판매 중단 | 기존 주문 스냅샷 불변, 신규 판매만 제한 |
 | 단일 센터 충족 비율별 합성 주문 | 주문 성공률, 평균 센터 수, 거리, P95/P99, 탐색 제한 실패율 비교 |
 
-## 11. 남은 설계 및 변경 범위
+## 11. 확장 범위
 
-- 3-4 DB·ERD: 컬럼 타입·FK·CHECK·UNIQUE·인덱스·입고/부분 취소 및 용량 모델.
-- 3-5 상태: 주문·예약·입고·배송 상태 전이와 부분 성공/미충족/결제·만료·출고 경쟁.
-- 3-6 API: 입력 검증, 응답, 중복 요청 및 멱등 키.
-- 3-7 트랜잭션·동시성: 주문 및 예약 상태 전이, 잠금 순서, 부분 성공 커밋 경계, 스케줄러 위치, JPA/JDBC 자원 공유, 결제 실패 및 재할당 원자성.
-- 3-8 할당 알고리즘: 배송 일정, 수요·거리·안전재고 가중치, 현재/예정 재고 우선순위, 복수 센터 분할과 동점 규칙.
-- 3-9 장애 및 복구: 프로세스 재시작, 입고 지연/부족, 배송 중단·회수, 고객 선택, 멱등 재시도와 작업 재개.
-- 3-10 구현·테스트 계획: 실제 인수 테스트 및 성능 실험.
-
-기본 모듈과 클래스 책임 설계는 합의되었으나 실제 클래스 선언, DB 마이그레이션, 테스트, 성능 결과는 이 문서에서 완료로 표시하지 않는다. 기존 정책 문서와 비교하여 상충하는 세부 조건이 발견되면 이후 상세 설계에서 명시적으로 변경 이력을 기록한다.
+입고 지연에 대한 고객 선택, 운송 중단과 검수 후 반품은 후속 설계다. 현재 [업무 API와 거래 경계](api-transaction-design.md)는 생성부터 배송 완료까지의 내부 처리와 모의 결제를 대상으로 한다.
